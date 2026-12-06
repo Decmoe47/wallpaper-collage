@@ -138,6 +138,33 @@ pub fn reveal(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+pub fn open_url(url: &str) -> io::Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let operation = wide("open");
+    let target = wide(url);
+    // Values above SE_ERR_* (32) are shell handles; below means the launch failed.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "无法在浏览器中打开下载页面（错误 {result}）"
+        )))
+    }
+}
+
+#[cfg(windows)]
 pub fn instance_lock(data: &Path) -> io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::create_dir_all(data)?;
@@ -211,4 +238,9 @@ pub fn set_startup(_enabled: bool) -> io::Result<()> {
 #[cfg(not(windows))]
 pub fn reveal(_path: &Path) -> io::Result<()> {
     Err(io::Error::other("仅 Windows 支持资源管理器定位"))
+}
+
+#[cfg(not(windows))]
+pub fn open_url(_url: &str) -> io::Result<()> {
+    Err(io::Error::other("仅 Windows 支持打开下载页面"))
 }

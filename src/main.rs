@@ -4,6 +4,7 @@ mod catalog;
 mod layout;
 mod platform;
 mod render;
+mod update;
 mod version;
 mod worker;
 
@@ -15,12 +16,23 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
-    sync::mpsc::{Receiver, Sender, TryRecvError},
+    sync::mpsc::{Receiver, Sender, TryRecvError, channel},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use worker::{Browse, Event, Settings, Task};
 
 slint::include_modules!();
+
+type UpdateResult = Result<Option<update::Version>, String>;
+
+const UPDATE_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 fn main() -> Result<(), slint::PlatformError> {
     slint::BackendSelector::new()
@@ -45,11 +57,15 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_app_version(version::DISPLAY.into());
     let starting_hidden = std::env::args_os().any(|arg| arg == "--tray");
     let (tasks, events) = worker::start(data, settings.clone());
+    let (update_tasks, update_results) = channel();
     let controller = Rc::new(Controller {
         ui: ui.as_weak(),
         tray: WallpaperTray::new()?,
         tasks,
         events,
+        update_tasks,
+        update_results,
+        update_checking: Cell::new(false),
         settings: RefCell::new(settings),
         photos: RefCell::new(Vec::new()),
         preview_tiles: RefCell::new(Vec::new()),
@@ -67,6 +83,8 @@ fn main() -> Result<(), slint::PlatformError> {
         timer: slint::Timer::default(),
         schedule_timer: slint::Timer::default(),
         release_timer: slint::Timer::default(),
+        update_timer: slint::Timer::default(),
+        update_poll: slint::Timer::default(),
     });
     controller.show_sources();
     controller.show_options();
@@ -156,6 +174,8 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     on!(on_run_schedule_now, |app| app.run_scheduled());
     on!(on_startup_changed, |app| app.update_startup());
+    on!(on_check_update, |app| app.start_update_check(true));
+    on!(on_open_release_page, |app| app.open_release_page());
 
     let weak = Rc::downgrade(&controller);
     controller.tray.on_open_window(move || {
@@ -181,6 +201,7 @@ fn main() -> Result<(), slint::PlatformError> {
         CloseRequestResponse::KeepWindowShown
     });
     controller.arm_schedule();
+    controller.arm_updates();
     if starting_hidden {
         controller.tray.show()?;
     } else {
@@ -197,6 +218,9 @@ struct Controller {
     tray: WallpaperTray,
     tasks: Sender<Task>,
     events: Receiver<Event>,
+    update_tasks: Sender<UpdateResult>,
+    update_results: Receiver<UpdateResult>,
+    update_checking: Cell<bool>,
     settings: RefCell<Settings>,
     photos: RefCell<Vec<PathBuf>>,
     preview_tiles: RefCell<Vec<PreviewTile>>,
@@ -209,6 +233,8 @@ struct Controller {
     timer: slint::Timer,
     schedule_timer: slint::Timer,
     release_timer: slint::Timer,
+    update_timer: slint::Timer,
+    update_poll: slint::Timer,
 }
 
 impl Controller {
@@ -599,6 +625,117 @@ impl Controller {
             );
         }
         self.arm_schedule();
+    }
+
+    fn arm_updates(self: &Rc<Self>) {
+        if self.update_due() {
+            self.start_update_check(false);
+        }
+        let weak = Rc::downgrade(self);
+        self.update_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(3600),
+            move || {
+                if let Some(controller) = weak.upgrade()
+                    && controller.update_due()
+                {
+                    controller.start_update_check(false);
+                }
+            },
+        );
+    }
+
+    fn update_due(&self) -> bool {
+        self.settings
+            .borrow()
+            .last_update_check
+            .is_none_or(|last| now_seconds().saturating_sub(last) >= UPDATE_INTERVAL.as_secs())
+    }
+
+    fn start_update_check(self: &Rc<Self>, manual: bool) {
+        if self.update_checking.replace(true) {
+            return;
+        }
+        let ui = self.ui();
+        ui.set_update_checking(true);
+        if manual {
+            ui.set_update_status("正在检查更新…".into());
+        }
+        let sender = self.update_tasks.clone();
+        let spawned = std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || {
+                let _ = sender.send(update::check());
+            });
+        if spawned.is_err() {
+            self.finish_update(Err("无法启动检查更新的线程".into()), manual);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.update_poll.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(200),
+            move || {
+                if let Some(controller) = weak.upgrade() {
+                    controller.poll_update(manual);
+                }
+            },
+        );
+    }
+
+    fn poll_update(self: &Rc<Self>, manual: bool) {
+        let result = match self.update_results.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("检查更新意外中断".into()),
+        };
+        self.update_poll.stop();
+        self.finish_update(result, manual);
+    }
+
+    fn finish_update(self: &Rc<Self>, result: UpdateResult, manual: bool) {
+        self.update_checking.set(false);
+        let ui = self.ui();
+        ui.set_update_checking(false);
+        let latest = match result {
+            Ok(latest) => latest,
+            Err(error) => {
+                ui.set_update_status(error.clone().into());
+                if manual {
+                    ui.set_status(error.into());
+                }
+                return;
+            }
+        };
+        let checked_at = now_seconds();
+        self.settings.borrow_mut().last_update_check = Some(checked_at);
+        let _ = self.tasks.send(Task::UpdateChecked(checked_at));
+        let current = update::Version::current();
+        match latest.filter(|version| *version > current) {
+            Some(version) => {
+                ui.set_update_available(true);
+                ui.set_update_version(format!("v{version}").into());
+                ui.set_update_status(format!("发现新版本 v{version}").into());
+                if manual {
+                    ui.set_status(format!("发现新版本 v{version}，已打开下载页面").into());
+                    self.open_release_page();
+                }
+            }
+            None => {
+                ui.set_update_available(false);
+                ui.set_update_version("".into());
+                ui.set_update_status(format!("已是最新版本 v{current}").into());
+                if manual {
+                    ui.set_status("已是最新版本".into());
+                }
+            }
+        }
+    }
+
+    fn open_release_page(&self) {
+        if let Err(error) = platform::open_url(update::DOWNLOAD_URL) {
+            self.ui().set_status(error.to_string().into());
+        }
     }
 
     fn update_startup(&self) {
