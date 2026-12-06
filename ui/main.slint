@@ -402,6 +402,7 @@ export component MainWindow inherits Window {
     callback set-wallpaper();
     callback check-update();
     callback open-release-page();
+    callback open-repository();
 
     TouchArea {
         enabled: root.photo-menu-open;
@@ -846,6 +847,10 @@ export component MainWindow inherits Window {
                                 label: root.update-checking ? "正在检查…" : "检查更新";
                                 enabled: !root.update-checking;
                                 pressed => { root.check-update(); }
+                            }
+                            Action {
+                                label: "GitHub 仓库";
+                                pressed => { root.open-repository(); }
                             }
                             if root.update-available: Action {
                                 label: "下载 " + root.update-version;
