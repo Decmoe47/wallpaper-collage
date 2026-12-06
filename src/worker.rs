@@ -24,6 +24,7 @@ pub struct Settings {
     pub format: Format,
     pub schedule: Schedule,
     pub close_to_tray: bool,
+    pub last_update_check: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -71,6 +72,7 @@ impl Default for Settings {
             format: Format::Png,
             schedule: Schedule::default(),
             close_to_tray: false,
+            last_update_check: None,
         }
     }
 }
@@ -98,6 +100,7 @@ pub enum Task {
     },
     Export(PathBuf, Format),
     Apply,
+    UpdateChecked(u64),
 }
 
 #[derive(Clone, Default)]
@@ -257,6 +260,11 @@ impl Worker {
                     .map(|()| "已设为 Windows 桌面壁纸".to_owned())
                     .unwrap_or_else(|error| format!("设置壁纸失败 · {error}"));
                 events.send(Event::Finished(status)).is_ok()
+            }
+            Task::UpdateChecked(at) => {
+                self.settings.last_update_check = Some(at);
+                let _ = self.save_settings();
+                true
             }
         }
     }
