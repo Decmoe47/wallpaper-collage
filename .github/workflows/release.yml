@@ -1,0 +1,63 @@
+name: Release for Windows
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install stable Rust' }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to select stable Rust' }
+
+      - name: Validate the release tag
+        shell: pwsh
+        run: |
+          $manifest = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to read Cargo package metadata' }
+          $package = ($manifest | ConvertFrom-Json).packages | Where-Object name -CEQ 'wallpaper-collage'
+          if ($null -eq $package) { throw 'The wallpaper-collage package is missing' }
+          $version = $package.version
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or $tag -cne "v$version") {
+            throw "Tag '$tag' must match the Cargo package version 'v$version'."
+          }
+          "WALLPAPER_COLLAGE_RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Test and build Windows x64
+        shell: pwsh
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -LiteralPath 'target/release/wallpaper-collage.exe' -Destination 'dist/wallpaper-collage-windows-x64.exe'
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" 'dist/wallpaper-collage-windows-x64.exe' --repo "$env:GITHUB_REPOSITORY" --verify-tag --title "$env:RELEASE_VERSION" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to publish GitHub Release' }

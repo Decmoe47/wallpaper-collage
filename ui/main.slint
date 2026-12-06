@@ -1,0 +1,902 @@
+import { CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+
+export struct LibraryImage {
+    name: string,
+    thumbnail: image,
+    excluded: bool,
+    row: int,
+    column: int,
+}
+
+export struct PreviewImage {
+    name: string,
+    excluded: bool,
+    left: float,
+    top: float,
+    wide: float,
+    tall: float,
+}
+
+export component WallpaperTray inherits SystemTrayIcon {
+    title: "壁纸拼贴";
+    icon: @image-url("../assets/app.png");
+    in property <string> status: "壁纸拼贴";
+    tooltip: root.status;
+    visible: false;
+    callback open-window();
+    callback quit-app();
+    clicked => { root.open-window(); }
+    Menu {
+        MenuItem { title: "打开壁纸拼贴"; activated => { root.open-window(); } }
+        MenuSeparator {}
+        MenuItem { title: "退出"; activated => { root.quit-app(); } }
+    }
+}
+
+global Palette {
+    out property <color> paper: #f8f9fb;
+    out property <color> card: #ffffff;
+    out property <color> line: #e0e4ea;
+    out property <color> ink: #202632;
+    out property <color> muted: #5c6573;
+    out property <color> accent: #345b48;
+    out property <color> soft: #edf1f6;
+}
+
+component Action inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    in property <bool> selected: false;
+    callback pressed();
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.pressed(); } }
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: focus.has-focus ? Palette.accent : root.primary ? transparent : Palette.line;
+    background: !root.enabled ? #f1f3f6
+        : root.primary ? (area.has-hover ? #436d57 : Palette.accent)
+        : (root.selected || area.has-hover ? Palette.soft : Palette.card);
+    min-width: label-text.preferred-width + 18px;
+    min-height: 30px;
+    preferred-height: 32px;
+
+    label-text := Text {
+        text: root.label;
+        color: !root.enabled ? #798391 : root.primary ? #ffffff : Palette.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        font-size: 13px;
+        font-weight: root.primary || root.selected ? 600 : 400;
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.pressed();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { focus.focus(); root.pressed(); }
+    }
+}
+
+component Heading inherits Text {
+    color: Palette.ink;
+    font-weight: 700;
+    font-size: 15px;
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> collapsed;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    callback pressed();
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.pressed(); } }
+    height: 40px;
+    border-radius: 8px;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: Palette.accent;
+    background: root.selected ? #e5eee9 : hitbox.has-hover ? #e9edf2 : transparent;
+    if root.selected: Rectangle {
+        x: 0px; y: (parent.height - self.height) / 2;
+        width: 3px; height: 19px; border-radius: 2px;
+        background: Palette.accent;
+    }
+    Path {
+        x: root.collapsed ? (parent.width - self.width) / 2 : 13px;
+        y: (parent.height - self.height) / 2;
+        width: 19px; height: 19px;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: root.glyph;
+        stroke: root.enabled ? Palette.accent : Palette.muted;
+        stroke-width: 1.7px;
+        fill: transparent;
+    }
+    if !root.collapsed: Text {
+        x: 43px; y: 0px; width: parent.width - self.x - 8px; height: parent.height;
+        text: root.label;
+        vertical-alignment: center;
+        color: root.enabled ? Palette.ink : Palette.muted;
+        font-weight: root.selected ? 650 : 500;
+        overflow: elide;
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.pressed();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    hitbox := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { focus.focus(); root.pressed(); }
+    }
+}
+
+component PhotoMenuAction inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> keyboard-selected;
+    callback activated();
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.activated(); }
+    height: 35px;
+    border-radius: 5px;
+    background: hit.has-hover || root.keyboard-selected ? #edf1f6 : transparent;
+    Path {
+        x: 10px; y: 9px; width: 17px; height: 17px;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: root.glyph;
+        fill: transparent;
+        stroke: Palette.muted;
+        stroke-width: 1.6px;
+    }
+    Text {
+        x: 36px; y: 0px; width: parent.width - 44px; height: parent.height;
+        text: root.label;
+        color: Palette.ink;
+        vertical-alignment: center;
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+}
+
+component Detail inherits Text {
+    color: Palette.muted;
+    font-size: 12px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Rule inherits Rectangle {
+    height: 1px;
+    background: Palette.line;
+}
+
+component Stepper inherits HorizontalLayout {
+    in property <int> value;
+    in property <int> minimum;
+    in property <int> maximum;
+    in property <int> step: 1;
+    in property <bool> enabled;
+    in property <string> unit;
+    callback changed(int);
+    spacing: 4px;
+    Action { label: "−"; width: 34px; enabled: root.enabled && root.value > root.minimum;
+        pressed => { root.changed(max(root.minimum, root.value - root.step)); } }
+    Detail { text: root.value + root.unit; width: 49px; color: Palette.ink; horizontal-alignment: center; }
+    Action { label: "+"; width: 34px; enabled: root.enabled && root.value < root.maximum;
+        pressed => { root.changed(min(root.maximum, root.value + root.step)); } }
+}
+
+component Thumbnail inherits Rectangle {
+    in property <LibraryImage> item;
+    in property <bool> enabled;
+    callback toggled();
+    callback menu-requested(length, length);
+    accessible-role: button;
+    accessible-label: (root.item.excluded ? "恢复 " : "排除 ") + root.item.name;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.toggled(); } }
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: hit.has-hover || focus.has-focus ? Palette.accent : Palette.line;
+    background: Palette.soft;
+    clip: true;
+    Image {
+        y: 4px; x: 4px; width: parent.width - 8px; height: parent.height - 33px;
+        source: root.item.thumbnail; image-fit: contain; opacity: root.item.excluded ? 0.45 : 1;
+    }
+    Detail {
+        x: 7px; y: parent.height - 28px; width: parent.width - 14px; height: 26px;
+        text: root.item.name; horizontal-alignment: center;
+    }
+    if root.item.excluded || hit.has-hover: Rectangle {
+        height: 21px;
+        y: 1px;
+        background: #1c2c24de;
+        Text {
+            text: root.item.excluded && hit.has-hover ? "恢复" : root.item.excluded ? "已排除" : "排除";
+            color: white;
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) {
+                root.menu-requested(root.absolute-position.x + root.width / 2,
+                    root.absolute-position.y + root.height / 2);
+                return accept;
+            }
+            if (event.text == " " || event.text == Key.Return) {
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { focus.focus(); root.toggled(); }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
+                root.menu-requested(self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "壁纸拼贴";
+    icon: @image-url("../assets/app.png");
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 13px;
+    preferred-width: 1260px;
+    preferred-height: 697px;
+    min-width: 910px;
+    min-height: 555px;
+    background: Palette.paper;
+
+    in property <image> preview;
+    in property <bool> has-preview;
+    in property <bool> busy;
+    in property <bool> has-assets;
+    in property <string> status: "就绪";
+    in property <string> library-summary: "0 张";
+    in property <string> library-range;
+    in property <[LibraryImage]> photos;
+    in property <[PreviewImage]> preview-images;
+    in property <float> preview-aspect: 1.7777778;
+    in-out property <int> screen-page: 0;
+    in-out property <bool> sidebar-collapsed;
+    in-out property <string> library-query;
+    in-out property <bool> library-excluded-only;
+    in property <int> library-rows;
+    in property <string> preview-summary;
+    in property <[string]> sources;
+    in-out property <int> source-index: 0;
+    in property <int> page: 0;
+    in property <int> pages: 0;
+    in property <int> minimum-count: 4;
+    in property <int> maximum-count: 8;
+    in-out property <int> close-behavior: 0;
+    in-out property <bool> schedule-enabled;
+    in-out property <bool> schedule-apply: true;
+    in-out property <string> schedule-minutes: "30";
+    in property <string> schedule-directory;
+    out property <bool> schedule-details-enabled: root.schedule-enabled && !root.busy;
+    in-out property <bool> startup-enabled;
+    in property <int> gap: 12;
+    in property <int> emphasis: 55;
+    in property <int> background-index: 0;
+    in property <bool> crop: true;
+    in-out property <bool> recursive: true;
+    in-out property <int> format-index: 0;
+    in-out property <string> output-width: "1920";
+    in-out property <string> output-height: "1080";
+    in property <string> resolution: "1920 × 1080";
+    in property <string> app-version;
+
+    property <bool> photo-menu-open;
+    property <bool> photo-menu-library;
+    property <int> photo-menu-index;
+    property <string> photo-menu-name;
+    property <bool> photo-menu-excluded;
+    property <length> photo-menu-x;
+    property <length> photo-menu-y;
+    property <int> photo-menu-selection: -1;
+
+    function show-photo-menu(library: bool, index: int, name: string, excluded: bool, x: length, y: length) {
+        if !root.busy {
+            root.photo-menu-library = library;
+            root.photo-menu-index = index;
+            root.photo-menu-name = name;
+            root.photo-menu-excluded = excluded;
+            root.photo-menu-x = x - root.absolute-position.x;
+            root.photo-menu-y = y - root.absolute-position.y;
+            root.photo-menu-selection = -1;
+            root.photo-menu-open = true;
+            menu-focus.focus();
+        }
+    }
+
+    function use-photo-menu(exclusion: bool) {
+        root.photo-menu-open = false;
+        if root.photo-menu-library {
+            if exclusion { root.toggle-photo(root.photo-menu-index); }
+            else { root.reveal-library-photo(root.photo-menu-index); }
+        } else {
+            if exclusion { root.toggle-preview-photo(root.photo-menu-index); }
+            else { root.reveal-preview-photo(root.photo-menu-index); }
+        }
+    }
+
+    changed screen-page => { root.photo-menu-open = false; }
+    changed busy => { if root.busy { root.photo-menu-open = false; } }
+
+    callback add-folder();
+    callback add-files();
+    callback refresh();
+    callback remove-source(int);
+    callback recursion-changed();
+    callback toggle-photo(int);
+    callback reveal-library-photo(int);
+    callback change-page(int);
+    callback open-page(int);
+    callback change-minimum-count(int);
+    callback change-maximum-count(int);
+    callback reveal-preview-photo(int);
+    callback toggle-preview-photo(int);
+    callback close-behavior-changed();
+    callback schedule-enabled-changed();
+    callback schedule-apply-changed();
+    callback schedule-interval-changed();
+    callback pick-schedule-directory();
+    callback clear-schedule-directory();
+    callback run-schedule-now();
+    callback startup-changed();
+    callback change-gap(int);
+    callback change-emphasis(int);
+    callback change-background(int);
+    callback change-crop(bool);
+    callback change-size();
+    callback use-monitor-size();
+    callback format-changed();
+    callback regenerate();
+    callback save-wallpaper();
+    callback set-wallpaper();
+
+    TouchArea {
+        enabled: root.photo-menu-open;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { root.photo-menu-open = false; }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 0px;
+        Rectangle {
+            width: root.sidebar-collapsed ? 61px : 146px;
+            background: #f0f3f7;
+            Rectangle {
+                x: parent.width - 1px; width: 1px;
+                background: Palette.line;
+            }
+            VerticalLayout {
+                alignment: start;
+                padding: 10px;
+                spacing: 5px;
+                NavItem {
+                    label: root.sidebar-collapsed ? "展开侧栏" : "折叠侧栏";
+                    collapsed: root.sidebar-collapsed;
+                    glyph: root.sidebar-collapsed ? "M3 5h18v14H3z M9 5v14 M13 9l3 3-3 3"
+                        : "M3 5h18v14H3z M9 5v14 M16 9l-3 3 3 3";
+                    pressed => { root.sidebar-collapsed = !root.sidebar-collapsed; }
+                }
+                Rule {}
+                NavItem {
+                    label: "首页"; collapsed: root.sidebar-collapsed; selected: root.screen-page == 0;
+                    glyph: "M3 11l9-7 9 7 M5 10v10h5v-6h4v6h5V10";
+                    enabled: !root.busy; pressed => { root.open-page(0); }
+                }
+                NavItem {
+                    label: "图片库"; collapsed: root.sidebar-collapsed; selected: root.screen-page == 1;
+                    glyph: "M3 5h18v14H3z M3 16l5-5 4 4 3-3 6 6 M14 9h2";
+                    enabled: !root.busy; pressed => { root.open-page(1); }
+                }
+                NavItem {
+                    label: "设置"; collapsed: root.sidebar-collapsed; selected: root.screen-page == 2;
+                    glyph: "M4 6h7m4 0h5M4 12h3m4 0h9M4 18h10m4 0h2M11 4h4v4h-4zM7 10h4v4H7zM14 16h4v4h-4z";
+                    enabled: !root.busy; pressed => { root.open-page(2); }
+                }
+                NavItem {
+                    label: "关于"; collapsed: root.sidebar-collapsed; selected: root.screen-page == 3;
+                    glyph: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18 M12 11v6 M12 7v1";
+                    enabled: !root.busy; pressed => { root.open-page(3); }
+                }
+            }
+        }
+        VerticalLayout {
+
+            if root.screen-page == 0: VerticalLayout {
+                HorizontalLayout {
+                    padding: 17px;
+                    padding-bottom: 0px;
+                    spacing: 18px;
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        spacing: 12px;
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            height: 32px;
+                            Heading { text: "壁纸预览"; font-size: 18px; vertical-alignment: center; }
+                            if root.has-preview: Detail { text: "  右键图片可打开所在文件夹"; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Detail { text: root.preview-summary; }
+                            Rectangle { width: 12px; }
+                            Rectangle {
+                                width: 114px;
+                                height: 29px;
+                                border-radius: 6px;
+                                background: Palette.soft;
+                                Text {
+                                    text: root.resolution;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                    font-size: 12px;
+                                    color: Palette.accent;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: root.has-preview ? transparent : #edf1f6;
+                            border-radius: 14px;
+                            if root.has-preview: Rectangle {
+                                width: min(parent.width - 2px, (parent.height - 2px) * root.preview-aspect);
+                                height: self.width / root.preview-aspect;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                background: Palette.card;
+                                drop-shadow-color: #20332842;
+                                drop-shadow-blur: 12px;
+                                drop-shadow-offset-y: 3px;
+                                Image {
+                                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                    source: root.preview; image-fit: fill;
+                                }
+                                Rectangle {
+                                    x: -1px; y: -1px; width: parent.width + 2px; height: parent.height + 2px;
+                                    border-width: 1px; border-color: #8eaa98;
+                                }
+                                for photo[index] in root.preview-images: TouchArea {
+                                    x: parent.width * photo.left;
+                                    y: parent.height * photo.top;
+                                    width: parent.width * photo.wide;
+                                    height: parent.height * photo.tall;
+                                    enabled: !root.busy;
+                                    pointer-event(event) => {
+                                        if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
+                                            root.show-photo-menu(false, index, photo.name, photo.excluded,
+                                                self.absolute-position.x + self.mouse-x,
+                                                self.absolute-position.y + self.mouse-y);
+                                        } else if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                            root.photo-menu-open = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if !root.has-preview: VerticalLayout {
+                                alignment: center;
+                                spacing: 15px;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 120px; height: 76px;
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: #536a5c;
+                                        Rectangle { x: 11px; y: 11px; width: 35px; height: 54px; background: #57715f; border-radius: 3px; }
+                                        Rectangle { x: 51px; y: 11px; width: 58px; height: 24px; background: #364d41; border-radius: 3px; }
+                                        Rectangle { x: 51px; y: 40px; width: 22px; height: 25px; background: #3e594a; border-radius: 3px; }
+                                        Rectangle { x: 78px; y: 40px; width: 31px; height: 25px; background: #688574; border-radius: 3px; }
+                                    }
+                                }
+                                Text {
+                                    text: root.busy ? "正在准备壁纸" : root.has-assets ? "没有可用的预览" : "从本地图片开始";
+                                    font-size: 20px; font-weight: 600;
+                                    color: Palette.ink; horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: root.busy ? "请稍候…" : root.has-assets ? "检查图片库中的排除项，或重新生成。" : "添加文件夹或图片，自动生成一张拼贴壁纸。";
+                                    color: Palette.muted; horizontal-alignment: center;
+                                }
+                                if !root.busy && !root.has-assets: HorizontalLayout {
+                                    alignment: center;
+                                    Action { label: "选择文件夹"; primary: true; width: 116px; pressed => { root.add-folder(); } }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Palette.line;
+                            background: Palette.card;
+                            height: 55px;
+                            HorizontalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+                                Action { label: "重新生成"; enabled: root.has-assets && !root.busy; width: 94px;
+                                    pressed => { root.regenerate(); } }
+                                Rectangle { horizontal-stretch: 1; }
+                                ComboBox {
+                                    width: 91px; enabled: !root.busy;
+                                    model: ["PNG", "JPEG", "WebP"]; current-index <=> root.format-index;
+                                    selected(_) => { root.format-changed(); }
+                                }
+                                Action { label: "导出壁纸"; enabled: root.has-preview && !root.busy; width: 92px;
+                                    pressed => { root.save-wallpaper(); } }
+                                Action { label: "设为桌面壁纸"; primary: true; enabled: root.has-preview && !root.busy; width: 116px;
+                                    pressed => { root.set-wallpaper(); } }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 326px;
+                        background: Palette.card;
+                        border-radius: 12px;
+                        border-color: Palette.line;
+                        border-width: 1px;
+
+                        ScrollView {
+                            content-height: max(self.height, settings-panel.preferred-height);
+                            content-width: self.width;
+                            horizontal-scrollbar-policy: always-off;
+                            settings-panel := VerticalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: self.preferred-height;
+                                padding-left: 13px;
+                                padding-right: 16px;
+                                padding-top: 12px;
+                                padding-bottom: 12px;
+                                spacing: 6px;
+                                alignment: start;
+
+                                HorizontalLayout {
+                                    Heading { text: "图片来源"; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Detail { text: root.library-summary; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Action { label: "添加文件夹"; enabled: !root.busy; horizontal-stretch: 1; pressed => { root.add-folder(); } }
+                                    Action { label: "添加图片"; enabled: !root.busy; horizontal-stretch: 1; pressed => { root.add-files(); } }
+                                    Action { label: "刷新"; enabled: !root.busy && root.sources.length > 0; pressed => { root.refresh(); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    ComboBox {
+                                        height: 32px; horizontal-stretch: 1;
+                                        enabled: !root.busy && root.sources.length > 0;
+                                        model: root.sources.length > 0 ? root.sources : ["尚未添加来源"];
+                                        current-index <=> root.source-index;
+                                    }
+                                    Action { label: "移除"; enabled: !root.busy && root.sources.length > 0;
+                                        pressed => { root.remove-source(root.source-index); } }
+                                }
+                                CheckBox {
+                                    text: "扫描子文件夹";
+                                    enabled: !root.busy;
+                                    checked <=> root.recursive;
+                                    toggled => { root.recursion-changed(); }
+                                }
+                                Rule {}
+
+                                Heading { text: "拼接参数"; }
+                                HorizontalLayout {
+                                    Detail { text: "最少张数"; font-size: 13px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Stepper { enabled: !root.busy; value: root.minimum-count; minimum: 1; maximum: root.maximum-count;
+                                        changed(value) => { root.change-minimum-count(value); } }
+                                }
+                                HorizontalLayout {
+                                    Detail { text: "最多张数"; font-size: 13px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Stepper { enabled: !root.busy; value: root.maximum-count; minimum: root.minimum-count; maximum: 16;
+                                        changed(value) => { root.change-maximum-count(value); } }
+                                }
+                                HorizontalLayout {
+                                    Detail { text: "图片间距"; font-size: 13px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Stepper { enabled: !root.busy; value: root.gap; minimum: 0; maximum: 32; step: 4; unit: " px";
+                                        changed(value) => { root.change-gap(value); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    Detail { text: "主图大小"; font-size: 13px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Action { label: "均衡"; enabled: !root.busy; selected: root.emphasis == 15; pressed => { root.change-emphasis(15); } }
+                                    Action { label: "适中"; enabled: !root.busy; selected: root.emphasis == 55; pressed => { root.change-emphasis(55); } }
+                                    Action { label: "突出"; enabled: !root.busy; selected: root.emphasis == 95; pressed => { root.change-emphasis(95); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    Detail { text: "图片填充"; font-size: 13px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Action { label: "完整显示"; enabled: !root.busy; selected: !root.crop; pressed => { root.change-crop(false); } }
+                                    Action { label: "轻度裁剪"; enabled: !root.busy; selected: root.crop; pressed => { root.change-crop(true); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    Detail { text: "空隙背景色"; font-size: 13px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Action { label: "松墨"; enabled: !root.busy; selected: root.background-index == 0; pressed => { root.change-background(0); } }
+                                    Action { label: "暖白"; enabled: !root.busy; selected: root.background-index == 1; pressed => { root.change-background(1); } }
+                                    Action { label: "蓝灰"; enabled: !root.busy; selected: root.background-index == 2; pressed => { root.change-background(2); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Detail { text: "分辨率"; font-size: 13px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    LineEdit { width: 57px; height: 32px; enabled: !root.busy; input-type: number;
+                                        text <=> root.output-width; accepted(_) => { root.change-size(); } }
+                                    Detail { text: "×"; }
+                                    LineEdit { width: 57px; height: 32px; enabled: !root.busy; input-type: number;
+                                        text <=> root.output-height; accepted(_) => { root.change-size(); } }
+                                    Action { label: "应用"; enabled: !root.busy; pressed => { root.change-size(); } }
+                                    Action { label: "主屏"; enabled: !root.busy; pressed => { root.use-monitor-size(); } }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    height: 28px;
+                    padding-right: 17px;
+                    padding-left: 17px;
+                    alignment: end;
+                    spacing: 7px;
+                    Rectangle {
+                        width: 7px; height: 7px; border-radius: 4px;
+                        y: (parent.height - self.height) / 2;
+                        background: root.busy ? #b08344 : #6c9478;
+                    }
+                    Detail { text: root.status; max-width: 520px; }
+                }
+            }
+            if root.screen-page == 1: VerticalLayout {
+                padding: 22px; spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Heading { text: "图片库"; font-size: 20px; vertical-alignment: center; }
+                    Detail { text: root.library-summary; }
+                    Rectangle { horizontal-stretch: 1; }
+                    LineEdit {
+                        width: 200px; enabled: !root.busy; placeholder-text: "搜索文件名";
+                        text <=> root.library-query; accepted(_) => { root.change-page(0); }
+                    }
+                    Action { label: "搜索"; enabled: !root.busy; pressed => { root.change-page(0); } }
+                    CheckBox { text: "仅显示已排除"; checked <=> root.library-excluded-only;
+                        enabled: !root.busy; toggled => { root.change-page(0); } }
+                }
+                Detail { text: "右键图片可查看完整文件名，并打开所在文件夹。"; }
+                if root.photos.length == 0: Detail {
+                    text: root.busy ? "正在读取图片…" : "当前没有符合条件的图片";
+                    vertical-stretch: 1;
+                    horizontal-alignment: center;
+                }
+                if root.photos.length > 0: ScrollView {
+                    content-height: root.library-rows * 132px;
+                    horizontal-scrollbar-policy: always-off;
+                    changed content-y => { root.photo-menu-open = false; }
+                    for photo[index] in root.photos: Thumbnail {
+                        width: (parent.width - 64px) / 6;
+                        height: 122px;
+                        x: photo.column * (self.width + 10px);
+                        y: photo.row * 132px;
+                        item: photo;
+                        enabled: !root.busy;
+                        toggled => { root.toggle-photo(index); }
+                        menu-requested(x, y) => { root.show-photo-menu(true, index, photo.name, photo.excluded, x, y); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Detail { text: root.library-range; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Action { label: "上一页"; enabled: !root.busy && root.page > 0; pressed => { root.change-page(root.page - 1); } }
+                    Action { label: "下一页"; enabled: !root.busy && root.page + 1 < root.pages; pressed => { root.change-page(root.page + 1); } }
+                }
+            }
+            if root.screen-page == 2: VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                alignment: start;
+                Heading { text: "设置"; font-size: 20px; }
+                Rectangle {
+                    border-radius: 12px; border-width: 1px; border-color: Palette.line; background: Palette.card;
+                    VerticalLayout {
+                        padding: 17px; spacing: 12px;
+                        Heading { text: "定时生成拼贴"; }
+                        CheckBox { text: "启用定时生成"; enabled: !root.busy; checked <=> root.schedule-enabled;
+                            toggled => { root.schedule-enabled-changed(); } }
+                        HorizontalLayout {
+                            alignment: start; spacing: 8px;
+                            Detail { text: "每"; color: root.schedule-enabled ? Palette.muted : #8c9389; }
+                            LineEdit { width: 80px; enabled: root.schedule-details-enabled; input-type: number;
+                                text <=> root.schedule-minutes; accepted(_) => { root.schedule-interval-changed(); } }
+                            Detail { text: "分钟"; color: root.schedule-enabled ? Palette.muted : #8c9389; }
+                            Action { label: "应用间隔"; enabled: root.schedule-details-enabled; pressed => { root.schedule-interval-changed(); } }
+                            if root.schedule-enabled && (!root.schedule-minutes.is-float()
+                                || root.schedule-minutes.to-float() < 1 || root.schedule-minutes.to-float() > 1440
+                                || root.schedule-minutes.to-float() != floor(root.schedule-minutes.to-float())):
+                                Detail { text: "间隔为 1–1440 分钟"; }
+                        }
+                        CheckBox { text: "自动设为桌面壁纸"; enabled: root.schedule-details-enabled; checked <=> root.schedule-apply;
+                            toggled => { root.schedule-apply-changed(); } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Detail { text: root.schedule-directory == "" ? "自动保存未启用" : root.schedule-directory;
+                                horizontal-stretch: 1; color: root.schedule-enabled ? Palette.muted : #8c9389; }
+                            Action { label: "选择保存文件夹"; enabled: root.schedule-details-enabled; pressed => { root.pick-schedule-directory(); } }
+                            if root.schedule-directory != "": Action { label: "停用保存"; enabled: root.schedule-details-enabled;
+                                pressed => { root.clear-schedule-directory(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            if root.schedule-enabled && !root.schedule-apply && root.schedule-directory == "":
+                                Detail { text: "请选择至少一种输出方式。"; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Action { label: "立即运行一次"; enabled: root.schedule-details-enabled && root.sources.length > 0
+                                && (root.schedule-apply || root.schedule-directory != "");
+                                pressed => { root.run-schedule-now(); } }
+                        }
+                    }
+                }
+                Rectangle {
+                    border-radius: 12px; border-width: 1px; border-color: Palette.line; background: Palette.card;
+                    VerticalLayout {
+                        padding: 17px; spacing: 10px;
+                        Heading { text: "启动与关闭"; }
+                        CheckBox { text: "登录 Windows 后在托盘启动"; enabled: !root.busy; checked <=> root.startup-enabled;
+                            toggled => { root.startup-changed(); } }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                            Detail { text: "点击窗口关闭按钮（×）时"; }
+                            ComboBox {
+                                width: 152px;
+                                accessible-label: "点击窗口关闭按钮时";
+                                enabled: !root.busy;
+                                model: ["直接关闭", "缩到托盘"];
+                                current-index <=> root.close-behavior;
+                                selected(_) => { root.close-behavior-changed(); }
+                            }
+                        }
+                        Detail { text: "缩到托盘两分钟后，释放预览和缩略图缓存占用的内存。"; }
+                    }
+                }
+            }
+            if root.screen-page == 3: VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                alignment: start;
+                Heading { text: "关于"; font-size: 20px; }
+                Rectangle {
+                    border-radius: 12px; border-width: 1px; border-color: Palette.line; background: Palette.card;
+                    HorizontalLayout {
+                        padding: 18px; spacing: 14px;
+                        Image {
+                            source: @image-url("../assets/app.png");
+                            width: 44px; height: 44px;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 5px;
+                            Heading { text: "壁纸拼贴"; }
+                            Detail { text: "版本 " + root.app-version; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    menu-card := Rectangle {
+        visible: root.photo-menu-open;
+        z: 10;
+        width: min(326px, root.width - 16px);
+        height: menu-layout.preferred-height;
+        x: clamp(root.photo-menu-x, 8px, root.width - self.width - 8px);
+        y: clamp(root.photo-menu-y, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Palette.line;
+        background: Palette.card;
+        drop-shadow-color: #192a4030;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 3px;
+        accessible-role: groupbox;
+        accessible-label: "图片操作";
+
+        TouchArea {}
+        menu-layout := VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+            Text {
+                text: root.photo-menu-name;
+                wrap: char-wrap;
+                font-size: 12px;
+                color: Palette.muted;
+                min-height: 25px;
+                vertical-alignment: center;
+            }
+            Rule {}
+            PhotoMenuAction {
+                label: "打开文件所在位置";
+                glyph: "M3 7h7l2 2h9v10H3z";
+                keyboard-selected: root.photo-menu-selection == 0;
+                activated => { root.use-photo-menu(false); }
+            }
+            PhotoMenuAction {
+                label: root.photo-menu-excluded ? "恢复图片" : "排除图片";
+                glyph: root.photo-menu-excluded ? "M5 12l4 4L19 6" : "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16 M8 12h8";
+                keyboard-selected: root.photo-menu-selection == 1;
+                activated => { root.use-photo-menu(true); }
+            }
+        }
+        menu-focus := FocusScope {
+            enabled: root.photo-menu-open;
+            changed has-focus => { if !self.has-focus { root.photo-menu-open = false; } }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.photo-menu-open = false;
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.photo-menu-selection = root.photo-menu-selection == 0 ? 1 : 0;
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.photo-menu-selection = root.photo-menu-selection == 1 ? 0 : 1;
+                    return accept;
+                }
+                if event.text == Key.Return || event.text == " " {
+                    root.use-photo-menu(root.photo-menu-selection == 1);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+}

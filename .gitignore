@@ -1,0 +1,9 @@
+/target/
+/dist/
+
+# Local editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,873 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod catalog;
+mod layout;
+mod platform;
+mod render;
+mod version;
+mod worker;
+
+use render::{Format, Options, PreviewTile};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer,
+};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc::{Receiver, Sender, TryRecvError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use worker::{Browse, Event, Settings, Task};
+
+slint::include_modules!();
+
+fn main() -> Result<(), slint::PlatformError> {
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .select()?;
+    let data = std::env::var_os("LOCALAPPDATA")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("WallpaperCollage");
+    #[cfg(windows)]
+    let _instance = match platform::instance_lock(&data) {
+        Ok(file) => Some(file),
+        Err(error) if error.raw_os_error() == Some(32) => return Ok(()),
+        Err(_) => None,
+    };
+    let mut settings: Settings =
+        catalog::read_json(&data.join("settings.json")).unwrap_or_default();
+    settings.options = settings.options.sanitize();
+    settings.schedule.minutes = settings.schedule.minutes.clamp(1, 1440);
+
+    let ui = MainWindow::new()?;
+    ui.set_app_version(version::DISPLAY.into());
+    let starting_hidden = std::env::args_os().any(|arg| arg == "--tray");
+    let (tasks, events) = worker::start(data, settings.clone());
+    let controller = Rc::new(Controller {
+        ui: ui.as_weak(),
+        tray: WallpaperTray::new()?,
+        tasks,
+        events,
+        settings: RefCell::new(settings),
+        photos: RefCell::new(Vec::new()),
+        preview_tiles: RefCell::new(Vec::new()),
+        hidden: Cell::new(starting_hidden),
+        loaded: Cell::new(false),
+        refresh_on_restore: Cell::new(false),
+        scheduled_in_progress: Cell::new(false),
+        quit_pending: Cell::new(false),
+        seed: Cell::new(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
+        ),
+        timer: slint::Timer::default(),
+        schedule_timer: slint::Timer::default(),
+        release_timer: slint::Timer::default(),
+    });
+    controller.show_sources();
+    controller.show_options();
+    controller.show_schedule();
+    ui.set_close_behavior(if controller.settings.borrow().close_to_tray {
+        1
+    } else {
+        0
+    });
+    ui.set_startup_enabled(platform::startup_enabled());
+    ui.set_recursive(controller.settings.borrow().recursive);
+    ui.set_format_index(match controller.settings.borrow().format {
+        Format::Png => 0,
+        Format::Jpeg => 1,
+        Format::WebP => 2,
+    });
+
+    macro_rules! on {
+        ($callback:ident, |$control:ident $(, $arg:ident)*| $action:expr) => {{
+            let $control = Rc::clone(&controller);
+            ui.$callback(move |$($arg),*| $action);
+        }};
+    }
+    on!(on_add_folder, |app| app.choose_sources(true));
+    on!(on_add_files, |app| app.choose_sources(false));
+    on!(on_remove_source, |app, index| app.remove_source(index));
+    on!(on_refresh, |app| app.scan());
+    on!(on_recursion_changed, |app| {
+        app.settings.borrow_mut().recursive = app.ui().get_recursive();
+        app.scan();
+    });
+    on!(on_change_page, |app, page| {
+        app.browse(page);
+    });
+    on!(on_open_page, |app, page| app.open_page(page));
+    on!(on_toggle_photo, |app, index| app.toggle_photo(index));
+    on!(on_reveal_library_photo, |app, index| {
+        if let Some(path) = app.photos.borrow().get(index as usize) {
+            app.reveal_path(path);
+        }
+    });
+    on!(on_regenerate, |app| {
+        app.next_seed();
+        app.generate();
+    });
+    on!(on_change_minimum_count, |app, count| app
+        .change_options(|opts| opts.minimum_count = count as usize));
+    on!(on_change_maximum_count, |app, count| app
+        .change_options(|opts| opts.maximum_count = count as usize));
+    on!(on_change_gap, |app, gap| app
+        .change_options(|opts| opts.gap = gap as u32));
+    on!(on_change_emphasis, |app, emphasis| app
+        .change_options(|opts| opts.emphasis = emphasis as u32));
+    on!(on_change_background, |app, color| app
+        .change_options(|opts| opts.background = color as usize));
+    on!(on_change_crop, |app, crop| app
+        .change_options(|opts| opts.crop = crop));
+    on!(on_change_size, |app| app.change_size());
+    on!(on_use_monitor_size, |app| app.use_monitor());
+    on!(on_format_changed, |app| app.change_format());
+    on!(on_save_wallpaper, |app| app.save());
+    on!(on_set_wallpaper, |app| app
+        .dispatch(Task::Apply, "正在设置桌面壁纸…"));
+    on!(on_reveal_preview_photo, |app, index| app
+        .reveal_photo(index));
+    on!(on_toggle_preview_photo, |app, index| app
+        .toggle_preview(index));
+    on!(on_close_behavior_changed, |app| {
+        app.settings.borrow_mut().close_to_tray = app.ui().get_close_behavior() == 1;
+        app.store("正在保存关闭行为…");
+    });
+    on!(on_schedule_enabled_changed, |app| {
+        app.settings.borrow_mut().schedule.enabled = app.ui().get_schedule_enabled();
+        app.commit_schedule();
+    });
+    on!(on_schedule_apply_changed, |app| {
+        app.settings.borrow_mut().schedule.apply = app.ui().get_schedule_apply();
+        app.commit_schedule();
+    });
+    on!(on_schedule_interval_changed, |app| app
+        .update_schedule_interval());
+    on!(on_pick_schedule_directory, |app| app
+        .pick_schedule_directory());
+    on!(on_clear_schedule_directory, |app| {
+        app.settings.borrow_mut().schedule.directory = None;
+        app.commit_schedule();
+    });
+    on!(on_run_schedule_now, |app| app.run_scheduled());
+    on!(on_startup_changed, |app| app.update_startup());
+
+    let weak = Rc::downgrade(&controller);
+    controller.tray.on_open_window(move || {
+        if let Some(controller) = weak.upgrade() {
+            controller.restore_window();
+        }
+    });
+    let weak = Rc::downgrade(&controller);
+    controller.tray.on_quit_app(move || {
+        if let Some(controller) = weak.upgrade() {
+            controller.request_quit();
+        }
+    });
+    let weak = Rc::downgrade(&controller);
+    ui.window().on_close_requested(move || {
+        if let Some(controller) = weak.upgrade() {
+            if controller.settings.borrow().close_to_tray {
+                controller.hide_window();
+            } else {
+                controller.request_quit();
+            }
+        }
+        CloseRequestResponse::KeepWindowShown
+    });
+    controller.arm_schedule();
+    if starting_hidden {
+        controller.tray.show()?;
+    } else {
+        ui.show()?;
+        if !controller.settings.borrow().sources.is_empty() {
+            controller.scan();
+        }
+    }
+    slint::run_event_loop_until_quit()
+}
+
+struct Controller {
+    ui: slint::Weak<MainWindow>,
+    tray: WallpaperTray,
+    tasks: Sender<Task>,
+    events: Receiver<Event>,
+    settings: RefCell<Settings>,
+    photos: RefCell<Vec<PathBuf>>,
+    preview_tiles: RefCell<Vec<PreviewTile>>,
+    hidden: Cell<bool>,
+    loaded: Cell<bool>,
+    refresh_on_restore: Cell<bool>,
+    scheduled_in_progress: Cell<bool>,
+    quit_pending: Cell<bool>,
+    seed: Cell<u64>,
+    timer: slint::Timer,
+    schedule_timer: slint::Timer,
+    release_timer: slint::Timer,
+}
+
+impl Controller {
+    fn ui(&self) -> MainWindow {
+        self.ui
+            .upgrade()
+            .expect("window is active while handling its callbacks")
+    }
+
+    fn show_sources(&self) {
+        let ui = self.ui();
+        let settings = self.settings.borrow();
+        let names: Vec<_> = settings
+            .sources
+            .iter()
+            .map(|source| {
+                source
+                    .file_name()
+                    .unwrap_or(source.as_os_str())
+                    .to_string_lossy()
+                    .as_ref()
+                    .into()
+            })
+            .collect();
+        let index = ui
+            .get_source_index()
+            .clamp(0, names.len().saturating_sub(1) as i32);
+        ui.set_sources(ModelRc::from(names.as_slice()));
+        ui.set_source_index(index);
+    }
+
+    fn show_options(&self) {
+        let ui = self.ui();
+        let options = self.settings.borrow().options;
+        ui.set_minimum_count(options.minimum_count as i32);
+        ui.set_maximum_count(options.maximum_count as i32);
+        ui.set_gap(options.gap as i32);
+        ui.set_emphasis(options.emphasis as i32);
+        ui.set_background_index(options.background as i32);
+        ui.set_crop(options.crop);
+        ui.set_output_width(options.width.to_string().into());
+        ui.set_output_height(options.height.to_string().into());
+        ui.set_resolution(format!("{} × {}", options.width, options.height).into());
+    }
+
+    fn dispatch(self: &Rc<Self>, task: Task, status: &str) {
+        let ui = self.ui();
+        if ui.get_busy() {
+            return;
+        }
+        if self.tasks.send(task).is_err() {
+            ui.set_status("图片处理线程已经停止".into());
+            return;
+        }
+        ui.set_busy(true);
+        ui.set_status(status.into());
+        let controller = Rc::downgrade(self);
+        self.timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(30),
+            move || {
+                if let Some(controller) = controller.upgrade() {
+                    controller.receive();
+                }
+            },
+        );
+    }
+
+    fn receive(self: &Rc<Self>) {
+        let ui = self.ui();
+        loop {
+            match self.events.try_recv() {
+                Ok(Event::Library {
+                    photos,
+                    page,
+                    pages,
+                    total,
+                    matched,
+                    ready,
+                    skipped,
+                }) => {
+                    self.photos
+                        .replace(photos.iter().map(|photo| photo.path.clone()).collect());
+                    let mut entries = Vec::new();
+                    let displayed = photos.len();
+                    for (index, photo) in photos.into_iter().enumerate() {
+                        if self.hidden.get() || ui.get_screen_page() != 1 {
+                            break;
+                        }
+                        let thumbnail = photo
+                            .pixels
+                            .map(|pixels| {
+                                let (width, height) = pixels.dimensions();
+                                Image::from_rgba8(
+                                    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                                        pixels.as_raw(),
+                                        width,
+                                        height,
+                                    ),
+                                )
+                            })
+                            .unwrap_or_default();
+                        entries.push(LibraryImage {
+                            name: photo.name.into(),
+                            thumbnail,
+                            excluded: photo.excluded,
+                            row: (index / 6) as i32,
+                            column: (index % 6) as i32,
+                        });
+                    }
+                    ui.set_photos(ModelRc::from(entries.as_slice()));
+                    ui.set_library_rows(entries.len().div_ceil(6) as i32);
+                    ui.set_page(page as i32);
+                    ui.set_pages(pages as i32);
+                    ui.set_library_range(if matched > 0 {
+                        let start = page * catalog::PAGE_SIZE;
+                        format!(
+                            "显示第 {}–{} 张 · 匹配 {matched} 张",
+                            start + 1,
+                            start + displayed
+                        )
+                        .into()
+                    } else {
+                        "匹配 0 张".into()
+                    });
+                    ui.set_has_assets(ready > 0);
+                    let summary = if skipped > 0 || ready != total {
+                        format!("{ready} / {total} 张可用")
+                    } else {
+                        format!("共 {total} 张")
+                    };
+                    ui.set_library_summary(summary.into());
+                }
+                Ok(Event::Preview {
+                    image,
+                    tiles,
+                    count,
+                    portraits,
+                    status,
+                }) => {
+                    if self.scheduled_in_progress.replace(false) {
+                        self.show_schedule_result(&status);
+                    }
+                    if self.hidden.get() {
+                        self.refresh_on_restore.set(true);
+                    } else {
+                        ui.set_has_preview(image.is_some());
+                        let options = self.settings.borrow().options;
+                        ui.set_preview_aspect(options.width as f32 / options.height as f32);
+                        let preview = image
+                            .map(|pixels| {
+                                let (width, height) = pixels.dimensions();
+                                Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
+                                    pixels.as_raw(),
+                                    width,
+                                    height,
+                                ))
+                            })
+                            .unwrap_or_default();
+                        ui.set_preview(preview);
+                        ui.set_preview_summary(if count > 0 {
+                            format!("{count} 张 · {portraits} 张竖图").into()
+                        } else {
+                            "".into()
+                        });
+                        self.preview_tiles.replace(tiles);
+                        self.show_preview_menu();
+                    }
+                    ui.set_status(status.into());
+                    ui.set_busy(false);
+                }
+                Ok(Event::Scheduled(status)) => {
+                    self.scheduled_in_progress.set(false);
+                    self.loaded.set(true);
+                    self.refresh_on_restore.set(true);
+                    self.show_schedule_result(&status);
+                    ui.set_status(status.into());
+                    ui.set_busy(false);
+                }
+                Ok(Event::Finished(status)) => {
+                    ui.set_status(status.into());
+                    ui.set_busy(false);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    ui.set_status("图片处理线程已经停止".into());
+                    ui.set_busy(false);
+                    break;
+                }
+            }
+        }
+        if !ui.get_busy() {
+            self.timer.stop();
+            if self.quit_pending.get() {
+                let _ = slint::quit_event_loop();
+            } else if !self.hidden.get() && self.refresh_on_restore.replace(false) {
+                self.restore_preview();
+            }
+        }
+    }
+
+    fn browse_request(&self, page: i32) -> Option<Browse> {
+        let ui = self.ui();
+        (ui.get_screen_page() == 1 && !self.hidden.get()).then(|| Browse {
+            page: page.max(0) as usize,
+            query: ui.get_library_query().to_string(),
+            excluded_only: ui.get_library_excluded_only(),
+        })
+    }
+
+    fn browse(self: &Rc<Self>, page: i32) {
+        if let Some(browse) = self.browse_request(page) {
+            self.dispatch(Task::Browse(browse), "正在读取图片库…");
+        }
+    }
+
+    fn open_page(self: &Rc<Self>, page: i32) {
+        let ui = self.ui();
+        if ui.get_screen_page() == page || ui.get_busy() {
+            return;
+        }
+        ui.set_screen_page(page);
+        if page == 1 {
+            self.browse(ui.get_page());
+        } else {
+            self.photos.borrow_mut().clear();
+            ui.set_photos(ModelRc::default());
+        }
+    }
+
+    fn show_preview_menu(&self) {
+        let settings = self.settings.borrow();
+        let images: Vec<_> = self
+            .preview_tiles
+            .borrow()
+            .iter()
+            .map(|tile| PreviewImage {
+                name: tile
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .as_ref()
+                    .into(),
+                excluded: settings.excluded.contains(&tile.path),
+                left: tile.bounds[0],
+                top: tile.bounds[1],
+                wide: tile.bounds[2],
+                tall: tile.bounds[3],
+            })
+            .collect();
+        self.ui()
+            .set_preview_images(ModelRc::from(images.as_slice()));
+    }
+
+    fn change_exclusion(&self, path: PathBuf) -> bool {
+        let mut settings = self.settings.borrow_mut();
+        if settings.excluded.remove(&path) {
+            false
+        } else {
+            settings.excluded.insert(path);
+            true
+        }
+    }
+
+    fn toggle_preview(self: &Rc<Self>, index: i32) {
+        if self.ui().get_busy() {
+            return;
+        }
+        let Some(path) = self
+            .preview_tiles
+            .borrow()
+            .get(index as usize)
+            .map(|tile| tile.path.clone())
+        else {
+            return;
+        };
+        let excluded = self.change_exclusion(path);
+        self.show_preview_menu();
+        self.store(if excluded {
+            "保存排除项…"
+        } else {
+            "保存恢复项…"
+        });
+    }
+
+    fn reveal_photo(&self, index: i32) {
+        if let Some(tile) = self.preview_tiles.borrow().get(index as usize) {
+            self.reveal_path(&tile.path);
+        }
+    }
+
+    fn reveal_path(&self, path: &std::path::Path) {
+        if let Err(error) = platform::reveal(path) {
+            self.ui().set_status(error.to_string().into());
+        }
+    }
+
+    fn next_seed(&self) -> u64 {
+        let seed = self.seed.get().wrapping_add(1);
+        self.seed.set(seed);
+        seed
+    }
+
+    fn store(self: &Rc<Self>, status: &str) {
+        self.dispatch(Task::Store(self.settings.borrow().clone()), status);
+    }
+
+    fn show_schedule(&self) {
+        let ui = self.ui();
+        let settings = self.settings.borrow();
+        let schedule = &settings.schedule;
+        ui.set_schedule_enabled(schedule.enabled);
+        ui.set_schedule_apply(schedule.apply);
+        ui.set_schedule_minutes(schedule.minutes.to_string().into());
+        ui.set_schedule_directory(
+            schedule
+                .directory
+                .as_deref()
+                .map(|dir| dir.to_string_lossy().as_ref().into())
+                .unwrap_or_default(),
+        );
+    }
+
+    fn show_schedule_result(&self, status: &str) {
+        self.tray.set_status(format!("壁纸拼贴 · {status}").into());
+    }
+
+    fn update_schedule_interval(self: &Rc<Self>) {
+        let ui = self.ui();
+        let Ok(minutes @ 1..=1440) = ui.get_schedule_minutes().trim().parse::<u32>() else {
+            return;
+        };
+        self.settings.borrow_mut().schedule.minutes = minutes;
+        self.commit_schedule();
+    }
+
+    fn commit_schedule(self: &Rc<Self>) {
+        self.show_schedule();
+        self.arm_schedule();
+        self.store("正在保存定时设置…");
+    }
+
+    fn arm_schedule(self: &Rc<Self>) {
+        self.schedule_timer.stop();
+        let schedule = &self.settings.borrow().schedule;
+        if schedule.runnable() && !self.quit_pending.get() {
+            self.schedule_after(Duration::from_secs(u64::from(schedule.minutes) * 60));
+        }
+    }
+
+    fn schedule_after(self: &Rc<Self>, duration: Duration) {
+        let weak = Rc::downgrade(self);
+        self.schedule_timer
+            .start(slint::TimerMode::SingleShot, duration, move || {
+                if let Some(controller) = weak.upgrade() {
+                    if controller.ui().get_busy() {
+                        controller.schedule_after(Duration::from_secs(2));
+                    } else {
+                        controller.run_scheduled();
+                    }
+                }
+            });
+    }
+
+    fn run_scheduled(self: &Rc<Self>) {
+        if self.quit_pending.get() || self.ui().get_busy() {
+            return;
+        }
+        let settings = self.settings.borrow().clone();
+        if !settings.schedule.enabled {
+            return;
+        }
+        if settings.sources.is_empty() || !settings.schedule.ready() {
+            self.show_schedule_result("请选择图片来源及输出方式");
+            self.ui().set_status("请选择图片来源及输出方式".into());
+        } else {
+            self.scheduled_in_progress.set(true);
+            self.loaded.set(true);
+            self.dispatch(
+                Task::Scheduled {
+                    settings,
+                    seed: self.next_seed(),
+                    preview: !self.hidden.get(),
+                    browse: self.browse_request(self.ui().get_page()),
+                },
+                "正在定时生成壁纸…",
+            );
+        }
+        self.arm_schedule();
+    }
+
+    fn update_startup(&self) {
+        let ui = self.ui();
+        match platform::set_startup(ui.get_startup_enabled()) {
+            Ok(()) => ui.set_status("开机启动设置已保存".into()),
+            Err(error) => {
+                ui.set_startup_enabled(platform::startup_enabled());
+                ui.set_status(format!("无法更新开机启动 · {error}").into());
+            }
+        }
+    }
+
+    fn hide_window(self: &Rc<Self>) {
+        if self.hidden.get() {
+            return;
+        }
+        if let Err(error) = self.tray.show() {
+            self.ui().set_status(error.to_string().into());
+            return;
+        }
+        if self.ui().hide().is_err() {
+            let _ = self.tray.hide();
+            return;
+        }
+        self.hidden.set(true);
+        let weak = Rc::downgrade(self);
+        self.release_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_secs(120),
+            move || {
+                if let Some(controller) = weak.upgrade()
+                    && controller.hidden.get()
+                {
+                    let ui = controller.ui();
+                    ui.set_has_preview(false);
+                    ui.set_preview(Image::default());
+                    ui.set_photos(ModelRc::default());
+                    ui.set_preview_images(ModelRc::default());
+                    controller.photos.borrow_mut().clear();
+                    controller.preview_tiles.borrow_mut().clear();
+                    controller.refresh_on_restore.set(true);
+                    let _ = controller.tasks.send(Task::Release);
+                }
+            },
+        );
+    }
+
+    fn restore_window(self: &Rc<Self>) {
+        let ui = self.ui();
+        if ui.show().is_err() {
+            return;
+        }
+        ui.window().set_minimized(false);
+        self.hidden.set(false);
+        self.release_timer.stop();
+        let _ = self.tray.hide();
+        if !self.loaded.get() || self.refresh_on_restore.get() || ui.get_busy() {
+            ui.set_screen_page(0);
+            if ui.get_busy() {
+                self.refresh_on_restore.set(true);
+            } else {
+                self.refresh_on_restore.set(false);
+                self.restore_preview();
+            }
+        }
+    }
+
+    fn restore_preview(self: &Rc<Self>) {
+        if self.loaded.get() {
+            self.dispatch(Task::Redraw, "正在恢复预览…");
+        } else if !self.settings.borrow().sources.is_empty() {
+            self.scan();
+        }
+    }
+
+    fn request_quit(&self) {
+        self.quit_pending.set(true);
+        self.schedule_timer.stop();
+        if !self.ui().get_busy() {
+            let _ = slint::quit_event_loop();
+        }
+    }
+
+    fn scan(self: &Rc<Self>) {
+        self.loaded.set(true);
+        self.dispatch(
+            Task::Scan {
+                settings: self.settings.borrow().clone(),
+                seed: self.seed.get(),
+                browse: self.browse_request(0),
+            },
+            "正在扫描图片来源…",
+        );
+    }
+
+    fn generate(self: &Rc<Self>) {
+        self.dispatch(
+            Task::Generate {
+                settings: self.settings.borrow().clone(),
+                seed: self.seed.get(),
+                browse: self.browse_request(self.ui().get_page()),
+            },
+            "正在生成预览…",
+        );
+    }
+
+    fn remove_source(self: &Rc<Self>, index: i32) {
+        let mut settings = self.settings.borrow_mut();
+        if index < 0 || index as usize >= settings.sources.len() {
+            return;
+        }
+        settings.sources.remove(index as usize);
+        drop(settings);
+        self.show_sources();
+        self.scan();
+    }
+
+    fn toggle_photo(self: &Rc<Self>, index: i32) {
+        let Some(path) = self.photos.borrow().get(index as usize).cloned() else {
+            return;
+        };
+        self.change_exclusion(path);
+        self.generate();
+    }
+
+    fn change_options(self: &Rc<Self>, change: impl FnOnce(&mut Options)) {
+        let mut settings = self.settings.borrow_mut();
+        change(&mut settings.options);
+        settings.options = settings.options.sanitize();
+        drop(settings);
+        self.show_options();
+        self.generate();
+    }
+
+    fn change_size(self: &Rc<Self>) {
+        let ui = self.ui();
+        match (
+            ui.get_output_width().trim().parse(),
+            ui.get_output_height().trim().parse(),
+        ) {
+            (Ok(width), Ok(height)) if render::valid_size(width, height) => {
+                self.change_options(|opts| {
+                    opts.width = width;
+                    opts.height = height;
+                });
+            }
+            _ => ui.set_status("请输入 320–8192 × 240–8192，且不超过 4000 万像素".into()),
+        }
+    }
+
+    fn use_monitor(self: &Rc<Self>) {
+        match platform::primary_resolution() {
+            Some((width, height)) if render::valid_size(width, height) => {
+                self.change_options(|opts| {
+                    opts.width = width;
+                    opts.height = height;
+                });
+            }
+            _ => self
+                .ui()
+                .set_status("无法应用主屏分辨率，请手动输入".into()),
+        }
+    }
+
+    fn change_format(self: &Rc<Self>) {
+        let mut settings = self.settings.borrow_mut();
+        settings.format = match self.ui().get_format_index() {
+            1 => Format::Jpeg,
+            2 => Format::WebP,
+            _ => Format::Png,
+        };
+        let settings = settings.clone();
+        self.dispatch(Task::Store(settings), "正在保存设置…");
+    }
+
+    #[cfg(windows)]
+    fn pick_schedule_directory(self: &Rc<Self>) {
+        let ui = self.ui();
+        let directory = rfd::FileDialog::new()
+            .set_parent(&ui.window().window_handle())
+            .set_title("选择壁纸自动保存文件夹")
+            .pick_folder();
+        if let Some(directory) = directory {
+            self.settings.borrow_mut().schedule.directory = Some(directory);
+            self.commit_schedule();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn pick_schedule_directory(self: &Rc<Self>) {
+        self.ui()
+            .set_status("文件夹选择器仅在 Windows 上可用".into());
+    }
+
+    #[cfg(windows)]
+    fn choose_sources(self: &Rc<Self>, folder: bool) {
+        let ui = self.ui();
+        let dialog = rfd::FileDialog::new().set_parent(&ui.window().window_handle());
+        let paths = if folder {
+            dialog
+                .set_title("选择图片文件夹")
+                .pick_folder()
+                .into_iter()
+                .collect()
+        } else {
+            dialog
+                .set_title("选择图片")
+                .add_filter("图片", &["jpg", "jpeg", "png", "webp", "bmp"])
+                .pick_files()
+                .unwrap_or_default()
+        };
+        let mut settings = self.settings.borrow_mut();
+        let before = settings.sources.len();
+        for path in paths {
+            if !settings.sources.contains(&path) {
+                settings.sources.push(path);
+            }
+        }
+        if settings.sources.len() != before {
+            let last = settings.sources.len() as i32 - 1;
+            drop(settings);
+            self.show_sources();
+            ui.set_source_index(last);
+            self.scan();
+        }
+    }
+
+    #[cfg(windows)]
+    fn save(self: &Rc<Self>) {
+        let ui = self.ui();
+        let format = self.settings.borrow().format;
+        let extension = format.extension();
+        let extensions: &[&str] = if matches!(format, Format::Jpeg) {
+            &["jpg", "jpeg"]
+        } else {
+            &[extension]
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_parent(&ui.window().window_handle())
+            .set_title("导出拼贴壁纸")
+            .set_file_name(format!("壁纸拼贴.{extension}"))
+            .add_filter(format.name(), extensions)
+            .save_file()
+        else {
+            return;
+        };
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                extensions
+                    .iter()
+                    .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+            })
+        {
+            ui.set_status(format!("文件名应以 .{extension} 结尾").into());
+            return;
+        }
+        self.dispatch(Task::Export(path, format), "正在合成并导出壁纸…");
+    }
+
+    #[cfg(not(windows))]
+    fn choose_sources(self: &Rc<Self>, _folder: bool) {
+        self.ui().set_status("图片选择器仅在 Windows 上可用".into());
+    }
+
+    #[cfg(not(windows))]
+    fn save(self: &Rc<Self>) {
+        self.ui().set_status("导出对话框仅在 Windows 上可用".into());
+    }
+}
