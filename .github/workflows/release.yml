@@ -19,7 +19,21 @@ jobs:
       - name: Check out the tagged source
         uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Reject tags that are not on main
+        shell: pwsh
+        run: |
+          git fetch --no-tags origin main
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to fetch the main branch' }
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to read the tagged commit' }
+          git merge-base --is-ancestor $commit origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tag '$env:GITHUB_REF_NAME' points at $commit, which is not on main. Releases are only built from main."
+          }
+          "Tag '$env:GITHUB_REF_NAME' is on main at $commit"
 
       - name: Set up Rust
         shell: pwsh

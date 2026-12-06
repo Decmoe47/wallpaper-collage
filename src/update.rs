@@ -1,4 +1,5 @@
 pub const DOWNLOAD_URL: &str = "https://github.com/Decmoe47/wallpaper-collage/releases/latest";
+pub const REPOSITORY_URL: &str = "https://github.com/Decmoe47/wallpaper-collage";
 
 const HOST: &str = "github.com";
 const RELEASE_PATH: &str = "/Decmoe47/wallpaper-collage/releases/latest";

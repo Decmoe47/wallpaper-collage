@@ -176,6 +176,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_startup_changed, |app| app.update_startup());
     on!(on_check_update, |app| app.start_update_check(true));
     on!(on_open_release_page, |app| app.open_release_page());
+    on!(on_open_repository, |app| app.open_repository());
 
     let weak = Rc::downgrade(&controller);
     controller.tray.on_open_window(move || {
@@ -724,7 +725,7 @@ impl Controller {
             None => {
                 ui.set_update_available(false);
                 ui.set_update_version("".into());
-                ui.set_update_status(format!("已是最新版本 v{current}").into());
+                ui.set_update_status("已是最新版本".into());
                 if manual {
                     ui.set_status("已是最新版本".into());
                 }
@@ -734,6 +735,12 @@ impl Controller {
 
     fn open_release_page(&self) {
         if let Err(error) = platform::open_url(update::DOWNLOAD_URL) {
+            self.ui().set_status(error.to_string().into());
+        }
+    }
+
+    fn open_repository(&self) {
+        if let Err(error) = platform::open_url(update::REPOSITORY_URL) {
             self.ui().set_status(error.to_string().into());
         }
     }
