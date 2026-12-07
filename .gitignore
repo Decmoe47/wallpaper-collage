@@ -1,5 +1,7 @@
 /target/
 /dist/
+.agents/
+.dsh-project-memory/
 
 # Local editor and OS files
 .idea/

@@ -22,6 +22,7 @@ use std::{
 #[serde(default)]
 pub struct Settings {
     pub sources: Vec<PathBuf>,
+    pub disabled_folders: HashSet<PathBuf>,
     pub excluded: HashSet<PathBuf>,
     pub recursive: bool,
     pub options: Options,
@@ -70,6 +71,7 @@ impl Default for Settings {
         }
         Self {
             sources: Vec::new(),
+            disabled_folders: HashSet::new(),
             excluded: HashSet::new(),
             recursive: true,
             options: options.sanitize(),
@@ -120,13 +122,32 @@ impl Task {
 pub struct Browse {
     pub page: usize,
     pub query: String,
-    pub excluded_only: bool,
+    pub exclusion: ExclusionFilter,
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum ExclusionFilter {
+    #[default]
+    All,
+    Excluded,
+    Included,
+}
+
+impl ExclusionFilter {
+    fn matches(self, excluded: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Excluded => excluded,
+            Self::Included => !excluded,
+        }
+    }
 }
 
 pub enum Event {
     Progress(String),
     ScanCancelled {
         sources: Vec<PathBuf>,
+        disabled_folders: HashSet<PathBuf>,
         recursive: bool,
     },
     Library {
@@ -153,6 +174,7 @@ pub struct Photo {
     pub path: PathBuf,
     pub name: String,
     pub excluded: bool,
+    pub excluded_by_folder: bool,
     pub pixels: Option<RgbaImage>,
 }
 
@@ -168,6 +190,7 @@ pub fn start(
         let mut worker = Worker {
             catalog: Catalog::open(&data),
             cache: Thumbnails::new(),
+            disabled_paths: Vec::new(),
             unreadable: HashSet::new(),
             composition: None,
             settings,
@@ -188,6 +211,7 @@ pub const READ_CANCELLED: &str = "已停止读取图片";
 struct Worker {
     catalog: Catalog,
     cache: Thumbnails,
+    disabled_paths: Vec<PathBuf>,
     unreadable: HashSet<PathBuf>,
     composition: Option<Composition>,
     settings: Settings,
@@ -206,7 +230,7 @@ impl Worker {
                 let Some(index_write) = self.scan(&settings, events) else {
                     return self.scan_cancelled(events);
                 };
-                self.settings = settings;
+                self.update_settings(settings);
                 let settings_write = self.save_settings();
                 let _ = events.send(Event::Progress("正在生成预览…".into()));
                 let mut preview = self.preview(seed);
@@ -240,7 +264,7 @@ impl Worker {
                 seed,
                 browse,
             } => {
-                self.settings = settings;
+                self.update_settings(settings);
                 let settings_write = self.save_settings();
                 let mut preview = self.preview(seed);
                 if let Event::Preview { status, .. } = &mut preview {
@@ -249,7 +273,7 @@ impl Worker {
                 events.send(self.library(browse.as_ref())).is_ok() && events.send(preview).is_ok()
             }
             Task::Store(settings) => {
-                self.settings = settings;
+                self.update_settings(settings);
                 let status = match self.save_settings() {
                     Ok(()) => "设置已保存".into(),
                     Err(error) => write_error("设置", &error),
@@ -276,7 +300,7 @@ impl Worker {
                 let Some(index_write) = self.scan(&settings, events) else {
                     return self.scan_cancelled(events);
                 };
-                self.settings = settings;
+                self.update_settings(settings);
                 let _ = events.send(Event::Progress("正在定时生成壁纸…".into()));
                 let mut status = self.scheduled(seed);
                 append_write_error(&mut status, "图片索引", index_write);
@@ -327,6 +351,29 @@ impl Worker {
         self.stop.load(Ordering::Relaxed)
     }
 
+    fn update_settings(&mut self, settings: Settings) {
+        // The catalog uses canonical paths, including for overlapping sources.
+        self.disabled_paths = settings
+            .disabled_folders
+            .iter()
+            .filter_map(|folder| folder.canonicalize().ok())
+            .collect();
+        self.settings = settings;
+    }
+
+    fn excluded_by_folder(disabled_paths: &[PathBuf], path: &Path) -> bool {
+        disabled_paths.iter().any(|folder| path.starts_with(folder))
+    }
+
+    fn is_excluded(&self, path: &Path) -> bool {
+        self.settings.excluded.contains(path)
+            || Self::excluded_by_folder(&self.disabled_paths, path)
+    }
+
+    fn is_ready(&self, path: &Path) -> bool {
+        !self.is_excluded(path) && !self.unreadable.contains(path)
+    }
+
     fn scan(&mut self, settings: &Settings, events: &Sender<Event>) -> Option<io::Result<()>> {
         let mut last_update = Instant::now();
         let result =
@@ -353,6 +400,7 @@ impl Worker {
         events
             .send(Event::ScanCancelled {
                 sources: self.settings.sources.clone(),
+                disabled_folders: self.settings.disabled_folders.clone(),
                 recursive: self.settings.recursive,
             })
             .is_ok()
@@ -368,11 +416,10 @@ impl Worker {
             .catalog
             .assets
             .iter()
-            .filter(|asset| {
-                !self.settings.excluded.contains(&asset.path)
-                    && !self.unreadable.contains(&asset.path)
-            })
+            .filter(|asset| self.is_ready(&asset.path))
             .count();
+        let excluded_by_folder = |path: &Path| Self::excluded_by_folder(&self.disabled_paths, path);
+        let individually_excluded = &self.settings.excluded;
         let matching: Vec<_> = browse
             .map(|browse| {
                 let query = browse.query.trim().to_lowercase();
@@ -380,15 +427,17 @@ impl Worker {
                     .assets
                     .iter()
                     .filter(|asset| {
-                        (!browse.excluded_only || self.settings.excluded.contains(&asset.path))
-                            && (query.is_empty()
-                                || asset
-                                    .path
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .to_lowercase()
-                                    .contains(&query))
+                        browse.exclusion.matches(
+                            individually_excluded.contains(&asset.path)
+                                || excluded_by_folder(&asset.path),
+                        ) && (query.is_empty()
+                            || asset
+                                .path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_lowercase()
+                                .contains(&query))
                     })
                     .collect()
             })
@@ -402,6 +451,7 @@ impl Worker {
             .take(PAGE_SIZE)
             .take_while(|_| !self.stop.load(Ordering::Relaxed))
             .map(|asset| {
+                let excluded_by_folder = excluded_by_folder(&asset.path);
                 let pixels = self
                     .cache
                     .get(asset, 225)
@@ -415,7 +465,8 @@ impl Worker {
                         .to_string_lossy()
                         .into_owned(),
                     path: asset.path.clone(),
-                    excluded: self.settings.excluded.contains(&asset.path),
+                    excluded: excluded_by_folder || individually_excluded.contains(&asset.path),
+                    excluded_by_folder,
                     pixels,
                 }
             })
@@ -450,10 +501,7 @@ impl Worker {
                 .catalog
                 .assets
                 .iter()
-                .filter(|asset| {
-                    !self.settings.excluded.contains(&asset.path)
-                        && !self.unreadable.contains(&asset.path)
-                })
+                .filter(|asset| self.is_ready(&asset.path))
                 .collect();
             let Some(composition) = Composition::create(&assets, self.settings.options, seed)
             else {
@@ -537,10 +585,7 @@ impl Worker {
                 .catalog
                 .assets
                 .iter()
-                .filter(|asset| {
-                    !self.settings.excluded.contains(&asset.path)
-                        && !self.unreadable.contains(&asset.path)
-                })
+                .filter(|asset| self.is_ready(&asset.path))
                 .collect();
             let Some(composition) = Composition::create(&assets, self.settings.options, seed)
             else {
@@ -722,7 +767,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             receive(),
-            Event::ScanCancelled { sources, recursive: true } if sources == settings.sources
+            Event::ScanCancelled { sources, recursive: true, .. } if sources == settings.sources
         ));
         stop.store(false, Ordering::Relaxed);
         tasks.send(Task::Browse(Browse::default())).unwrap();
@@ -809,7 +854,7 @@ mod tests {
                 browse: Some(Browse {
                     page: 0,
                     query: "PORTRAIT".into(),
-                    excluded_only: true,
+                    exclusion: ExclusionFilter::Excluded,
                 }),
             })
             .unwrap();
@@ -824,6 +869,161 @@ mod tests {
             } if photos[0].excluded
         ));
         assert!(matches!(receive(), Event::Preview { image: None, .. }));
+        drop(tasks);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn disabling_a_folder_preserves_its_index_and_filters_nested_photos() {
+        let directory = std::env::temp_dir().join(format!(
+            "wallpaper-disabled-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let source = directory.join("source");
+        let folder = source.join("album");
+        let manual = folder.join("manual.bmp");
+        let nested = folder.join("nested/child.bmp");
+        let keep = source.join("album-copy/keep.bmp");
+        for path in [&manual, &nested, &keep] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            RgbImage::from_pixel(64, 48, Rgb([20, 100, 130]))
+                .save(path)
+                .unwrap();
+        }
+        let mut settings = Settings {
+            sources: vec![source, folder.clone()],
+            excluded: HashSet::from([manual.canonicalize().unwrap()]),
+            options: Options {
+                width: 320,
+                height: 240,
+                minimum_count: 1,
+                maximum_count: 1,
+                ..Options::default()
+            },
+            ..Settings::default()
+        };
+        let data = directory.join("data");
+        let (tasks, events, _) = start(data.clone(), settings.clone());
+        let receive = || loop {
+            let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+            if !matches!(event, Event::Progress(_)) {
+                break event;
+            }
+        };
+        let library = |ready, matched| match receive() {
+            Event::Library {
+                total: 3,
+                ready: actual_ready,
+                matched: actual_matched,
+                photos,
+                ..
+            } => {
+                assert_eq!(actual_ready, ready);
+                assert_eq!(actual_matched, matched);
+                photos
+            }
+            _ => panic!("expected three indexed photos"),
+        };
+        tasks
+            .send(Task::Scan {
+                settings: settings.clone(),
+                seed: 42,
+                browse: None,
+            })
+            .unwrap();
+        library(2, 0);
+        assert!(matches!(receive(), Event::Preview { image: Some(_), .. }));
+        let index = data.join(catalog::METADATA_FILENAME);
+        let index_before = fs::read(&index).unwrap();
+        let modified_before = index.metadata().unwrap().modified().unwrap();
+
+        settings.disabled_folders.insert(folder.clone());
+        tasks
+            .send(Task::Generate {
+                settings: settings.clone(),
+                seed: 42,
+                browse: Some(Browse::default()),
+            })
+            .unwrap();
+        let photos = library(1, 3);
+        assert_eq!(
+            photos
+                .iter()
+                .filter(|photo| photo.excluded_by_folder && photo.excluded)
+                .count(),
+            2
+        );
+        assert!(photos.iter().all(|photo| photo.pixels.is_some()));
+        let keep = keep.canonicalize().unwrap();
+        assert!(
+            matches!(receive(), Event::Preview { tiles, .. } if tiles.len() == 1 && tiles[0].path == keep)
+        );
+        let persisted: Settings = catalog::read_json(&data.join("settings.json")).unwrap();
+        assert_eq!(persisted.disabled_folders, settings.disabled_folders);
+        assert_eq!(fs::read(&index).unwrap(), index_before);
+        assert_eq!(
+            index.metadata().unwrap().modified().unwrap(),
+            modified_before
+        );
+
+        for (exclusion, count) in [
+            (ExclusionFilter::Excluded, 2),
+            (ExclusionFilter::Included, 1),
+        ] {
+            tasks
+                .send(Task::Browse(Browse {
+                    exclusion,
+                    ..Browse::default()
+                }))
+                .unwrap();
+            let photos = library(1, count);
+            assert!(photos.iter().all(|photo| exclusion.matches(photo.excluded)));
+            assert!(matches!(receive(), Event::Finished(_)));
+        }
+
+        let output = directory.join("output");
+        fs::create_dir(&output).unwrap();
+        settings.schedule = Schedule {
+            enabled: true,
+            apply: false,
+            directory: Some(output),
+            ..Schedule::default()
+        };
+        tasks
+            .send(Task::Scheduled {
+                settings: settings.clone(),
+                seed: 42,
+                preview: true,
+                browse: None,
+            })
+            .unwrap();
+        library(1, 0);
+        let Event::Preview { tiles, status, .. } = receive() else {
+            panic!("expected scheduled preview");
+        };
+        assert!(status.starts_with("已自动保存"), "{status}");
+        assert!(tiles.len() == 1 && tiles[0].path == keep);
+        assert_eq!(fs::read(&index).unwrap(), index_before);
+
+        settings.disabled_folders.remove(&folder);
+        tasks
+            .send(Task::Generate {
+                settings,
+                seed: 42,
+                browse: Some(Browse {
+                    exclusion: ExclusionFilter::Excluded,
+                    ..Browse::default()
+                }),
+            })
+            .unwrap();
+        let photos = library(2, 1);
+        assert_eq!(photos[0].path, manual.canonicalize().unwrap());
+        assert!(!photos[0].excluded_by_folder);
+        assert!(matches!(receive(), Event::Preview { image: Some(_), .. }));
         drop(tasks);
         fs::remove_dir_all(directory).unwrap();
     }

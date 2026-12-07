@@ -4,8 +4,15 @@ export struct LibraryImage {
     name: string,
     thumbnail: image,
     excluded: bool,
+    excluded-by-folder: bool,
     row: int,
     column: int,
+}
+
+export struct SourceInfo {
+    path: string,
+    folder: bool,
+    disabled: bool,
 }
 
 export struct PreviewImage {
@@ -349,9 +356,9 @@ component Thumbnail inherits Rectangle {
     callback toggled();
     callback menu-requested(length, length);
     accessible-role: button;
-    accessible-label: (root.item.excluded ? "恢复 " : "排除 ") + root.item.name;
+    accessible-label: (root.item.excluded-by-folder ? "已排除（文件夹） " : root.item.excluded ? "恢复 " : "排除 ") + root.item.name;
     accessible-enabled: root.enabled;
-    accessible-action-default => { if (root.enabled) { root.toggled(); } }
+    accessible-action-default => { if root.enabled && !root.item.excluded-by-folder { root.toggled(); } }
     border-radius: 7px;
     border-width: 1px;
     border-color: hit.has-hover || focus.has-focus ? Palette.accent : Palette.line;
@@ -370,7 +377,7 @@ component Thumbnail inherits Rectangle {
         y: 1px;
         background: #1c2c24de;
         Text {
-            text: root.item.excluded && hit.has-hover ? "恢复" : root.item.excluded ? "已排除" : "排除";
+            text: root.item.excluded-by-folder ? "已排除（文件夹）" : root.item.excluded && hit.has-hover ? "恢复" : root.item.excluded ? "已排除" : "排除";
             color: white;
             font-size: 11px;
             horizontal-alignment: center;
@@ -385,7 +392,7 @@ component Thumbnail inherits Rectangle {
                     root.absolute-position.y + root.height / 2);
                 return accept;
             }
-            if (event.text == " " || event.text == Key.Return) {
+            if !root.item.excluded-by-folder && (event.text == " " || event.text == Key.Return) {
                 root.toggled();
                 return accept;
             }
@@ -394,8 +401,11 @@ component Thumbnail inherits Rectangle {
     }
     hit := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { focus.focus(); root.toggled(); }
+        mouse-cursor: root.item.excluded-by-folder ? default : pointer;
+        clicked => {
+            focus.focus();
+            if !root.item.excluded-by-folder { root.toggled(); }
+        }
         pointer-event(event) => {
             if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
                 root.menu-requested(self.absolute-position.x + self.mouse-x,
@@ -431,14 +441,15 @@ export component MainWindow inherits Window {
     in-out property <int> screen-page: 0;
     in-out property <bool> sidebar-collapsed;
     in-out property <string> library-query;
-    in-out property <bool> library-excluded-only;
+    in-out property <int> library-exclusion-filter;
     in property <int> library-rows;
     in property <string> preview-summary;
     in property <[string]> sources;
-    in property <[string]> source-paths;
+    in property <[SourceInfo]> source-details;
     in-out property <int> source-index: 0;
-    private property <string> selected-source-path: root.source-index >= 0 && root.source-index < root.source-paths.length
-        ? root.source-paths[root.source-index] : "";
+    private property <SourceInfo> empty-source;
+    private property <SourceInfo> selected-source: root.source-index >= 0 && root.source-index < root.source-details.length
+        ? root.source-details[root.source-index] : root.empty-source;
     in property <int> page: 0;
     in property <int> pages: 0;
     in property <int> minimum-count: 4;
@@ -470,16 +481,18 @@ export component MainWindow inherits Window {
     property <int> photo-menu-index;
     property <string> photo-menu-name;
     property <bool> photo-menu-excluded;
+    property <bool> photo-menu-excluded-by-folder;
     property <length> photo-menu-x;
     property <length> photo-menu-y;
     property <int> photo-menu-selection: -1;
 
-    function show-photo-menu(library: bool, index: int, name: string, excluded: bool, x: length, y: length) {
+    function show-photo-menu(library: bool, index: int, name: string, excluded: bool, excluded-by-folder: bool, x: length, y: length) {
         if !root.busy {
             root.photo-menu-library = library;
             root.photo-menu-index = index;
             root.photo-menu-name = name;
             root.photo-menu-excluded = excluded;
+            root.photo-menu-excluded-by-folder = excluded-by-folder;
             root.photo-menu-x = x - root.absolute-position.x;
             root.photo-menu-y = y - root.absolute-position.y;
             root.photo-menu-selection = -1;
@@ -507,6 +520,7 @@ export component MainWindow inherits Window {
     callback refresh();
     callback cancel-read();
     callback remove-source(int);
+    callback toggle-source(int);
     callback open-source(int);
     callback copy-source-path(string) -> bool;
     callback fit-source-path(string, length) -> string;
@@ -666,7 +680,7 @@ export component MainWindow inherits Window {
                                     enabled: !root.busy;
                                     pointer-event(event) => {
                                         if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
-                                            root.show-photo-menu(false, index, photo.name, photo.excluded,
+                                            root.show-photo-menu(false, index, photo.name, photo.excluded, false,
                                                 self.absolute-position.x + self.mouse-x,
                                                 self.absolute-position.y + self.mouse-y);
                                         } else if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
@@ -776,11 +790,16 @@ export component MainWindow inherits Window {
                                         model: root.sources.length > 0 ? root.sources : ["尚未添加来源"];
                                         current-index <=> root.source-index;
                                     }
+                                    if root.selected-source.folder: Action {
+                                        label: root.selected-source.disabled ? "启用" : "禁用";
+                                        enabled: !root.busy;
+                                        pressed => { root.toggle-source(root.source-index); }
+                                    }
                                     Action { label: "移除"; enabled: !root.busy && root.sources.length > 0;
                                         pressed => { root.remove-source(root.source-index); } }
                                 }
-                                if !root.selected-source-path.is-empty: source-path-row := SourcePathRow {
-                                    path: root.selected-source-path;
+                                if !root.selected-source.path.is-empty: source-path-row := SourcePathRow {
+                                    path: root.selected-source.path;
                                     fit-path(path, width) => { return root.fit-source-path(path, width); }
                                     copy-path(path) => { return root.copy-source-path(path); }
                                     open-path => { root.open-source(root.source-index); }
@@ -864,8 +883,13 @@ export component MainWindow inherits Window {
                         text <=> root.library-query; accepted(_) => { root.change-page(0); }
                     }
                     Action { label: "搜索"; enabled: !root.busy; pressed => { root.change-page(0); } }
-                    CheckBox { text: "仅显示已排除"; checked <=> root.library-excluded-only;
-                        enabled: !root.busy; toggled => { root.change-page(0); } }
+                    ComboBox {
+                        width: 144px;
+                        enabled: !root.busy;
+                        model: ["全部图片", "仅显示已排除", "仅显示未排除"];
+                        current-index <=> root.library-exclusion-filter;
+                        selected(_) => { root.change-page(0); }
+                    }
                 }
                 Detail { text: "右键图片可查看完整文件名，并打开所在文件夹。"; }
                 if root.photos.length == 0: Detail {
@@ -885,7 +909,9 @@ export component MainWindow inherits Window {
                         item: photo;
                         enabled: !root.busy;
                         toggled => { root.toggle-photo(index); }
-                        menu-requested(x, y) => { root.show-photo-menu(true, index, photo.name, photo.excluded, x, y); }
+                        menu-requested(x, y) => {
+                            root.show-photo-menu(true, index, photo.name, photo.excluded, photo.excluded-by-folder, x, y);
+                        }
                     }
                 }
                 HorizontalLayout {
@@ -1066,11 +1092,15 @@ export component MainWindow inherits Window {
                 keyboard-selected: root.photo-menu-selection == 0;
                 activated => { root.use-photo-menu(false); }
             }
-            PhotoMenuAction {
+            if !root.photo-menu-excluded-by-folder: PhotoMenuAction {
                 label: root.photo-menu-excluded ? "恢复图片" : "排除图片";
                 glyph: root.photo-menu-excluded ? "M5 12l4 4L19 6" : "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16 M8 12h8";
                 keyboard-selected: root.photo-menu-selection == 1;
                 activated => { root.use-photo-menu(true); }
+            }
+            if root.photo-menu-excluded-by-folder: Detail {
+                height: 28px;
+                text: "在图片来源中启用文件夹";
             }
         }
         menu-focus := FocusScope {
@@ -1082,11 +1112,11 @@ export component MainWindow inherits Window {
                     return accept;
                 }
                 if event.text == Key.DownArrow {
-                    root.photo-menu-selection = root.photo-menu-selection == 0 ? 1 : 0;
+                    root.photo-menu-selection = !root.photo-menu-excluded-by-folder && root.photo-menu-selection == 0 ? 1 : 0;
                     return accept;
                 }
                 if event.text == Key.UpArrow {
-                    root.photo-menu-selection = root.photo-menu-selection == 1 ? 0 : 1;
+                    root.photo-menu-selection = root.photo-menu-excluded-by-folder || root.photo-menu-selection == 1 ? 0 : 1;
                     return accept;
                 }
                 if event.text == Key.Return || event.text == " " {
