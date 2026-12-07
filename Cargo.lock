@@ -4720,8 +4720,9 @@ dependencies = [
 
 [[package]]
 name = "wallpaper-collage"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
+ "arboard",
  "embed-resource",
  "image",
  "rfd",
@@ -4729,6 +4730,7 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-build",
+ "unicode-segmentation",
  "windows-sys 0.61.2",
  "zune-jpeg",
 ]
