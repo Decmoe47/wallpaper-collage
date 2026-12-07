@@ -4720,7 +4720,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaper-collage"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arboard",
  "embed-resource",

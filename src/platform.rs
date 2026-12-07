@@ -138,11 +138,6 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-    };
-    use windows_sys::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
 
     let name = wide(path);
     // Canonical filesystem paths carry the extended path prefix. The shell parser
@@ -160,34 +155,10 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     } else {
         name
     };
-    if path.is_dir() {
-        let result = shell_execute("explore", &name);
-        return if result > 32 {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "无法打开资源管理器（错误 {result}）"
-            )))
-        };
-    }
-    let initialized = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
-    if initialized >= 0 {
-        let mut item = null_mut();
-        let parsed =
-            unsafe { SHParseDisplayName(name.as_ptr(), null_mut(), &mut item, 0, null_mut()) };
-        let selected = if parsed >= 0 && !item.is_null() {
-            // Zero child IDs tells Explorer to open the parent and select this item.
-            unsafe { SHOpenFolderAndSelectItems(item, 0, null(), 0) >= 0 }
-        } else {
-            false
-        };
-        unsafe {
-            CoTaskMemFree(item.cast());
-            CoUninitialize();
-        }
-        if selected {
-            return Ok(());
-        }
+    let directory = path.is_dir();
+    let result = reveal_with_shell(&name, directory);
+    if directory || result.is_ok() {
+        return result;
     }
     if !path.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "原图已移动或删除"));
@@ -205,6 +176,79 @@ pub fn reveal(path: &Path) -> io::Result<()> {
         .spawn()
         .map(|_| ())
         .map_err(|error| io::Error::other(format!("无法打开资源管理器：{error}")))
+}
+
+#[cfg(windows)]
+fn reveal_with_shell(name: &[u16], directory: bool) -> io::Result<()> {
+    use std::ptr::null;
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+
+    let initialized = unsafe {
+        CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    if initialized < 0 {
+        return Err(io::Error::other(format!(
+            "无法初始化资源管理器操作（0x{initialized:08X}）"
+        )));
+    }
+    let result = if directory {
+        open_explorer_directory(name)
+    } else {
+        select_explorer_file(name)
+    };
+    unsafe { CoUninitialize() };
+    result
+}
+
+#[cfg(windows)]
+fn open_explorer_directory(name: &[u16]) -> io::Result<()> {
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb = wide("explore");
+    let mut operation = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // The worker has no message loop to finish an asynchronous launch.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: name.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    if unsafe { ShellExecuteExW(&mut operation) } != 0 {
+        Ok(())
+    } else {
+        let error = io::Error::last_os_error();
+        Err(io::Error::other(format!("无法打开资源管理器：{error}")))
+    }
+}
+
+#[cfg(windows)]
+fn select_explorer_file(name: &[u16]) -> io::Result<()> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
+
+    let mut item = null_mut();
+    let parsed = unsafe { SHParseDisplayName(name.as_ptr(), null_mut(), &mut item, 0, null_mut()) };
+    if parsed < 0 || item.is_null() {
+        return Err(io::Error::other("无法解析原图路径"));
+    }
+    // Zero child IDs tells Explorer to open the parent and select this item.
+    let selected = unsafe { SHOpenFolderAndSelectItems(item, 0, null(), 0) };
+    unsafe { CoTaskMemFree(item.cast()) };
+    if selected >= 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other("无法在资源管理器中选中原图"))
+    }
 }
 
 #[cfg(windows)]
