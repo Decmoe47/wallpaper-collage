@@ -7,11 +7,15 @@ use image::{RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,6 +107,15 @@ pub enum Task {
     UpdateChecked(u64),
 }
 
+impl Task {
+    pub fn can_stop_reading(&self) -> bool {
+        matches!(
+            self,
+            Self::Scan { .. } | Self::Browse(_) | Self::Redraw | Self::Scheduled { .. }
+        )
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Browse {
     pub page: usize,
@@ -111,6 +124,11 @@ pub struct Browse {
 }
 
 pub enum Event {
+    Progress(String),
+    ScanCancelled {
+        sources: Vec<PathBuf>,
+        recursive: bool,
+    },
     Library {
         photos: Vec<Photo>,
         page: usize,
@@ -138,9 +156,14 @@ pub struct Photo {
     pub pixels: Option<RgbaImage>,
 }
 
-pub fn start(data: PathBuf, settings: Settings) -> (Sender<Task>, Receiver<Event>) {
+pub fn start(
+    data: PathBuf,
+    settings: Settings,
+) -> (Sender<Task>, Receiver<Event>, Arc<AtomicBool>) {
     let (tasks, queued) = channel();
     let (events, results) = channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
     thread::spawn(move || {
         let mut worker = Worker {
             catalog: Catalog::open(&data),
@@ -149,6 +172,7 @@ pub fn start(data: PathBuf, settings: Settings) -> (Sender<Task>, Receiver<Event
             composition: None,
             settings,
             data,
+            stop: worker_stop,
         };
         while let Ok(task) = queued.recv() {
             if !worker.run(task, &events) {
@@ -156,8 +180,10 @@ pub fn start(data: PathBuf, settings: Settings) -> (Sender<Task>, Receiver<Event
             }
         }
     });
-    (tasks, results)
+    (tasks, results, stop)
 }
+
+pub const READ_CANCELLED: &str = "已停止读取图片";
 
 struct Worker {
     catalog: Catalog,
@@ -166,6 +192,7 @@ struct Worker {
     composition: Option<Composition>,
     settings: Settings,
     data: PathBuf,
+    stop: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -176,19 +203,37 @@ impl Worker {
                 seed,
                 browse,
             } => {
+                let Some(index_write) = self.scan(&settings, events) else {
+                    return self.scan_cancelled(events);
+                };
                 self.settings = settings;
-                self.unreadable.clear();
-                let cache_warning = self
-                    .catalog
-                    .scan(&self.settings.sources, self.settings.recursive)
-                    .is_err();
-                let save_warning = self.save_settings().is_err();
-                let preview = self.preview(seed, save_warning || cache_warning);
-                events.send(self.library(browse.as_ref())).is_ok() && events.send(preview).is_ok()
+                let settings_write = self.save_settings();
+                let _ = events.send(Event::Progress("正在生成预览…".into()));
+                let mut preview = self.preview(seed);
+                if browse.is_some() && !self.stopped() {
+                    let _ = events.send(Event::Progress("正在读取缩略图…".into()));
+                }
+                let library = self.library(browse.as_ref());
+                let library = if self.stopped() {
+                    self.library(None)
+                } else {
+                    library
+                };
+                if let Event::Preview { status, .. } = &mut preview {
+                    if self.stopped() {
+                        *status = READ_CANCELLED.into();
+                    }
+                    append_write_error(status, "图片索引", index_write);
+                    append_write_error(status, "设置", settings_write);
+                }
+                events.send(library).is_ok() && events.send(preview).is_ok()
             }
             Task::Browse(browse) => {
-                events.send(self.library(Some(&browse))).is_ok()
-                    && events.send(Event::Finished("就绪".into())).is_ok()
+                let library = self.library(Some(&browse));
+                if self.stopped() {
+                    return events.send(Event::Finished(READ_CANCELLED.into())).is_ok();
+                }
+                events.send(library).is_ok() && events.send(Event::Finished("就绪".into())).is_ok()
             }
             Task::Generate {
                 settings,
@@ -196,18 +241,21 @@ impl Worker {
                 browse,
             } => {
                 self.settings = settings;
-                let save_warning = self.save_settings().is_err();
-                let preview = self.preview(seed, save_warning);
+                let settings_write = self.save_settings();
+                let mut preview = self.preview(seed);
+                if let Event::Preview { status, .. } = &mut preview {
+                    append_write_error(status, "设置", settings_write);
+                }
                 events.send(self.library(browse.as_ref())).is_ok() && events.send(preview).is_ok()
             }
             Task::Store(settings) => {
                 self.settings = settings;
                 let status = match self.save_settings() {
-                    Ok(()) => "设置已保存",
-                    Err(_) => "无法保存本地设置",
+                    Ok(()) => "设置已保存".into(),
+                    Err(error) => write_error("设置", &error),
                 };
                 events.send(self.library(None)).is_ok()
-                    && events.send(Event::Finished(status.into())).is_ok()
+                    && events.send(Event::Finished(status)).is_ok()
             }
             Task::Release => {
                 self.cache.clear();
@@ -225,15 +273,21 @@ impl Worker {
                 preview,
                 browse,
             } => {
+                let Some(index_write) = self.scan(&settings, events) else {
+                    return self.scan_cancelled(events);
+                };
                 self.settings = settings;
-                self.unreadable.clear();
-                let _ = self
-                    .catalog
-                    .scan(&self.settings.sources, self.settings.recursive);
-                let status = self.scheduled(seed);
+                let _ = events.send(Event::Progress("正在定时生成壁纸…".into()));
+                let mut status = self.scheduled(seed);
+                append_write_error(&mut status, "图片索引", index_write);
                 if preview {
-                    events.send(self.library(browse.as_ref())).is_ok()
-                        && events.send(self.render_preview(status)).is_ok()
+                    let library = self.library(browse.as_ref());
+                    let library = if self.stopped() {
+                        self.library(None)
+                    } else {
+                        library
+                    };
+                    events.send(library).is_ok() && events.send(self.render_preview(status)).is_ok()
                 } else {
                     events.send(Event::Scheduled(status)).is_ok()
                 }
@@ -267,6 +321,41 @@ impl Worker {
                 true
             }
         }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn scan(&mut self, settings: &Settings, events: &Sender<Event>) -> Option<io::Result<()>> {
+        let mut last_update = Instant::now();
+        let result =
+            self.catalog
+                .scan(&settings.sources, settings.recursive, &self.stop, |count| {
+                    if last_update.elapsed() >= Duration::from_millis(150) {
+                        let _ = events
+                            .send(Event::Progress(format!("正在读取图片… 已检查 {count} 项")));
+                        last_update = Instant::now();
+                    }
+                });
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+            && self.stopped()
+        {
+            return None;
+        }
+        self.unreadable.clear();
+        Some(result)
+    }
+
+    fn scan_cancelled(&self, events: &Sender<Event>) -> bool {
+        events
+            .send(Event::ScanCancelled {
+                sources: self.settings.sources.clone(),
+                recursive: self.settings.recursive,
+            })
+            .is_ok()
     }
 
     fn save_settings(&self) -> std::io::Result<()> {
@@ -311,6 +400,7 @@ impl Worker {
             .into_iter()
             .skip(page * PAGE_SIZE)
             .take(PAGE_SIZE)
+            .take_while(|_| !self.stop.load(Ordering::Relaxed))
             .map(|asset| {
                 let pixels = self
                     .cache
@@ -341,7 +431,7 @@ impl Worker {
         }
     }
 
-    fn preview(&mut self, seed: u64, save_warning: bool) -> Event {
+    fn preview(&mut self, seed: u64) -> Event {
         self.composition = None;
         let mut status = if self.settings.sources.is_empty() {
             "请添加图片来源"
@@ -353,6 +443,9 @@ impl Worker {
         let mut tiles = Vec::new();
         let (mut count, mut portraits) = (0, 0);
         for _ in 0..=12 {
+            if self.stopped() {
+                break;
+            }
             let assets: Vec<_> = self
                 .catalog
                 .assets
@@ -369,7 +462,7 @@ impl Worker {
                 }
                 break;
             };
-            match composition.render(Some(&mut self.cache)) {
+            match composition.render(Some(&mut self.cache), Some(&self.stop)) {
                 Ok(rendered) => {
                     (count, portraits) = composition.counts();
                     image = Some(rendered);
@@ -378,18 +471,19 @@ impl Worker {
                     status = "预览已更新".into();
                     break;
                 }
+                Err(_) if self.stopped() => break,
                 Err(error) => {
                     self.unreadable.insert(error.path);
                     status = error.message;
                 }
             }
         }
+        if self.stopped() {
+            status = READ_CANCELLED.into();
+        }
         let skipped = self.unreadable.len() + self.catalog.skipped;
         if skipped > 0 {
             status.push_str(&format!(" · 跳过 {skipped} 项"));
-        }
-        if save_warning {
-            status.push_str(" · 本地缓存或设置写入失败");
         }
         Event::Preview {
             image,
@@ -405,7 +499,7 @@ impl Worker {
         let mut tiles = Vec::new();
         let (mut count, mut portraits) = (0, 0);
         if let Some(composition) = &self.composition {
-            match composition.render(Some(&mut self.cache)) {
+            match composition.render(Some(&mut self.cache), Some(&self.stop)) {
                 Ok(rendered) => {
                     image = Some(rendered);
                     (count, portraits) = composition.counts();
@@ -413,6 +507,9 @@ impl Worker {
                 }
                 Err(error) => status = format!("{status} · {}", error.message),
             }
+        }
+        if self.stopped() {
+            status = READ_CANCELLED.into();
         }
         Event::Preview {
             image,
@@ -433,6 +530,9 @@ impl Worker {
         }
         let mut error = "当前没有可用于定时拼贴的图片".to_owned();
         for _ in 0..=12 {
+            if self.stopped() {
+                return READ_CANCELLED.into();
+            }
             let assets: Vec<_> = self
                 .catalog
                 .assets
@@ -446,7 +546,8 @@ impl Worker {
             else {
                 break;
             };
-            let full = match composition.render(None) {
+            let full = match composition.render(None, Some(&self.stop)) {
+                _ if self.stopped() => return READ_CANCELLED.into(),
                 Ok(full) => full,
                 Err(failed) => {
                     self.unreadable.insert(failed.path);
@@ -500,7 +601,9 @@ impl Worker {
         {
             return Err("请选择其他文件名，以保留源图片".into());
         }
-        let full = composition.render(None).map_err(|error| error.message)?;
+        let full = composition
+            .render(None, None)
+            .map_err(|error| error.message)?;
         if let Some(format) = format {
             render::save(&full, path, format).map_err(|error| error.to_string())
         } else {
@@ -510,10 +613,25 @@ impl Worker {
     }
 }
 
+fn write_error(label: &str, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        format!("{label}写入失败（拒绝访问）")
+    } else {
+        format!("{label}写入失败（{error}）")
+    }
+}
+
+fn append_write_error(status: &mut String, label: &str, result: io::Result<()>) {
+    if let Err(error) = result {
+        status.push_str(" · ");
+        status.push_str(&write_error(label, &error));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{Rgb, RgbImage};
+    use image::{ImageEncoder, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -529,10 +647,17 @@ mod tests {
         let output = directory.join("output");
         fs::create_dir_all(&nested).unwrap();
         fs::create_dir(&output).unwrap();
-        let portrait = nested.join("portrait.PNG");
-        RgbImage::from_pixel(80, 120, Rgb([240, 100, 40]))
-            .save(&portrait)
+        let portrait = nested.join("portrait.JPG");
+        let mut jpeg = JpegEncoder::new(fs::File::create(&portrait).unwrap());
+        // EXIF orientation 6 rotates the landscape JPEG into a portrait.
+        jpeg.set_exif_metadata(
+            b"II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec(),
+        )
+        .unwrap();
+        jpeg.encode_image(&RgbImage::from_pixel(120, 80, Rgb([240, 100, 40])))
             .unwrap();
+        drop(jpeg);
         let panorama = source.join("landscape.bmp");
         RgbImage::from_pixel(160, 80, Rgb([20, 100, 130]))
             .save(&panorama)
@@ -549,8 +674,13 @@ mod tests {
             },
             ..Settings::default()
         };
-        let (tasks, events) = start(directory.join("data"), settings.clone());
-        let receive = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (tasks, events, stop) = start(directory.join("data"), settings.clone());
+        let receive = || loop {
+            let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+            if !matches!(event, Event::Progress(_)) {
+                break event;
+            }
+        };
         tasks
             .send(Task::Scan {
                 settings: settings.clone(),
@@ -578,6 +708,26 @@ mod tests {
                 ..
             }
         ));
+
+        stop.store(true, Ordering::Relaxed);
+        let mut changed = settings.clone();
+        changed.sources.clear();
+        changed.recursive = false;
+        tasks
+            .send(Task::Scan {
+                settings: changed,
+                seed: 42,
+                browse: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            receive(),
+            Event::ScanCancelled { sources, recursive: true } if sources == settings.sources
+        ));
+        stop.store(false, Ordering::Relaxed);
+        tasks.send(Task::Browse(Browse::default())).unwrap();
+        assert!(matches!(receive(), Event::Library { total: 2, .. }));
+        assert!(matches!(receive(), Event::Finished(_)));
 
         for format in [Format::Png, Format::Jpeg, Format::WebP] {
             let path = output.join(format!("test.{}", format.extension()));

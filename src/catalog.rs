@@ -1,16 +1,18 @@
-use image::{ImageDecoder, ImageReader, Limits, RgbaImage};
+use image::{ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage, metadata::Orientation};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fs::{self, Metadata},
-    io,
+    io::{self, BufRead},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
     time::SystemTime,
 };
 
 const MAX_SOURCE_PIXELS: u64 = 40_000_000;
 pub const PAGE_SIZE: usize = 24;
+pub const METADATA_FILENAME: &str = "metadata-v1.json";
 
 #[derive(Clone)]
 pub struct Asset {
@@ -42,66 +44,75 @@ pub struct Catalog {
     pub skipped: usize,
     metadata: BTreeMap<PathBuf, CachedMetadata>,
     metadata_path: PathBuf,
+    metadata_dirty: bool,
 }
 
 impl Catalog {
     pub fn open(directory: &Path) -> Self {
-        let metadata_path = directory.join("metadata-v1.json");
+        let metadata_path = directory.join(METADATA_FILENAME);
         let metadata = read_json(&metadata_path).unwrap_or_default();
         Self {
             assets: Vec::new(),
             skipped: 0,
             metadata,
             metadata_path,
+            metadata_dirty: false,
         }
     }
 
-    pub fn scan(&mut self, sources: &[PathBuf], recursive: bool) -> io::Result<()> {
-        self.assets.clear();
-        self.skipped = 0;
+    pub fn scan(
+        &mut self,
+        sources: &[PathBuf],
+        recursive: bool,
+        stop: &AtomicBool,
+        mut progress: impl FnMut(usize),
+    ) -> io::Result<()> {
+        let mut assets = Vec::new();
+        let mut skipped = 0;
         let mut seen = HashSet::new();
-        let mut pending = sources.to_vec();
+        let mut pending: Vec<_> = sources.iter().cloned().map(|path| (path, None)).collect();
         let mut next_cache = BTreeMap::new();
+        let data_directory = self
+            .metadata_path
+            .parent()
+            .and_then(|path| path.canonicalize().ok());
 
-        while let Some(path) = pending.pop() {
-            let (path, info) = match path
-                .canonicalize()
-                .and_then(|path| Ok((path.clone(), path.metadata()?)))
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    self.skipped += 1;
-                    continue;
+        while let Some((path, info)) = pending.pop() {
+            check_stop(stop)?;
+            let (path, info) = if let Some(info) = info {
+                (path, info)
+            } else {
+                match path
+                    .canonicalize()
+                    .and_then(|path| Ok((path.metadata()?, path)))
+                {
+                    Ok((info, path)) => (path, info),
+                    Err(_) => {
+                        skipped += 1;
+                        continue;
+                    }
                 }
             };
-            if !seen.insert(path.clone()) {
-                continue;
-            }
             if info.is_dir() {
+                if data_directory.as_ref() == Some(&path) || !seen.insert(path.clone()) {
+                    continue;
+                }
                 match fs::read_dir(&path) {
                     Ok(entries) => {
                         for entry in entries {
-                            match entry.and_then(|entry| Ok((entry.file_type()?, entry.path()))) {
-                                Ok((kind, child)) if kind.is_dir() && recursive => {
-                                    pending.push(child)
-                                }
-                                Ok((kind, child))
-                                    if !kind.is_dir()
-                                        && supported(&child)
-                                        && !is_scheduled_output(&child) =>
-                                {
-                                    pending.push(child)
-                                }
-                                Ok(_) => {}
-                                Err(_) => self.skipped += 1,
+                            check_stop(stop)?;
+                            match entry.and_then(|entry| scan_entry(entry, recursive)) {
+                                Ok(Some(child)) => pending.push(child),
+                                Ok(None) => {}
+                                Err(_) => skipped += 1,
                             }
                         }
                     }
-                    Err(_) => self.skipped += 1,
+                    Err(_) => skipped += 1,
                 }
                 continue;
             }
-            if !info.is_file() || !supported(&path) {
+            if !info.is_file() || !supported(&path) || next_cache.contains_key(&path) {
                 continue;
             }
 
@@ -118,23 +129,59 @@ impl Catalog {
                 },
             };
             if let Some(dimensions) = entry.dimensions {
-                self.assets.push(Asset {
+                assets.push(Asset {
                     path: path.clone(),
                     dimensions,
                     fingerprint,
                 });
             } else {
-                self.skipped += 1;
+                skipped += 1;
             }
             next_cache.insert(path, entry);
+            progress(next_cache.len());
         }
-        self.assets.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        if next_cache == self.metadata {
-            return Ok(());
+        assets.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        check_stop(stop)?;
+        self.assets = assets;
+        self.skipped = skipped;
+        if next_cache != self.metadata {
+            self.metadata = next_cache;
+            self.metadata_dirty = true;
         }
-        self.metadata = next_cache;
-        write_json(&self.metadata_path, &self.metadata)
+        if self.metadata_dirty {
+            write_json(&self.metadata_path, &self.metadata)?;
+            self.metadata_dirty = false;
+        }
+        Ok(())
     }
+}
+
+fn check_stop(stop: &AtomicBool) -> io::Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+fn scan_entry(
+    entry: fs::DirEntry,
+    recursive: bool,
+) -> io::Result<Option<(PathBuf, Option<Metadata>)>> {
+    let kind = entry.file_type()?;
+    let path = entry.path();
+    if kind.is_dir() {
+        return Ok(recursive.then_some((path, None)));
+    }
+    if !supported(&path) || is_scheduled_output(&path) {
+        return Ok(None);
+    }
+    // Windows supplies regular-file metadata with the directory listing.
+    let info = if kind.is_file() {
+        Some(entry.metadata()?)
+    } else {
+        None
+    };
+    Ok(Some((path, info)))
 }
 
 fn supported(path: &Path) -> bool {
@@ -168,11 +215,14 @@ fn fingerprint(info: &Metadata) -> Fingerprint {
 }
 
 fn reader(path: &Path) -> image::ImageResult<ImageReader<io::BufReader<fs::File>>> {
-    let mut reader = ImageReader::open(path)?.with_guessed_format()?;
+    let mut reader = io::BufReader::new(fs::File::open(path)?);
+    let format =
+        image::guess_format(reader.fill_buf()?).or_else(|_| ImageFormat::from_path(path))?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(24_000);
     limits.max_image_height = Some(24_000);
     limits.max_alloc = Some(320_000_000);
+    let mut reader = ImageReader::with_format(reader, format);
     reader.limits(limits);
     Ok(reader)
 }
@@ -187,11 +237,28 @@ fn check_source_size(width: u32, height: u32) -> image::ImageResult<()> {
 }
 
 fn dimensions(path: &Path) -> image::ImageResult<[u32; 2]> {
-    use image::metadata::Orientation::*;
-    let mut decoder = reader(path)?.into_decoder()?;
-    let (width, height) = decoder.dimensions();
+    use Orientation::*;
+    let reader = reader(path)?;
+    let ((width, height), orientation) = if reader.format() == Some(ImageFormat::Jpeg) {
+        // The image crate's JPEG decoder buffers the entire file even for header queries.
+        let options = zune_jpeg::zune_core::options::DecoderOptions::default()
+            .set_strict_mode(false)
+            .set_max_width(24_000)
+            .set_max_height(24_000);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(reader.into_inner(), options);
+        decoder.decode_headers().map_err(io::Error::other)?;
+        let (width, height) = decoder.dimensions().unwrap();
+        let orientation = decoder
+            .exif()
+            .and_then(|exif| Orientation::from_exif_chunk(exif))
+            .unwrap_or(NoTransforms);
+        ((width as u32, height as u32), orientation)
+    } else {
+        let mut decoder = reader.into_decoder()?;
+        (decoder.dimensions(), decoder.orientation()?)
+    };
     check_source_size(width, height)?;
-    Ok(match decoder.orientation()? {
+    Ok(match orientation {
         Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH => [height, width],
         _ => [width, height],
     })
