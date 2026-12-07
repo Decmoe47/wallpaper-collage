@@ -816,8 +816,21 @@ impl Controller {
     }
 
     fn reveal_path(&self, path: &std::path::Path) {
-        if let Err(error) = platform::reveal(path) {
-            self.ui().set_status(error.to_string().into());
+        let path = path.to_owned();
+        let ui = self.ui.clone();
+        // Explorer and filesystem calls can block while the window must stay responsive.
+        if let Err(error) = std::thread::Builder::new()
+            .name("explorer-reveal".into())
+            .spawn(move || {
+                if let Err(error) = platform::reveal(&path) {
+                    let _ = ui.upgrade_in_event_loop(move |ui| {
+                        ui.set_status(error.to_string().into());
+                    });
+                }
+            })
+        {
+            self.ui()
+                .set_status(format!("无法启动资源管理器操作：{error}").into());
         }
     }
 
