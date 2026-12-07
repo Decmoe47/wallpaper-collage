@@ -10,7 +10,8 @@ mod worker;
 
 use render::{Format, Options, PreviewTile};
 use slint::{
-    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer,
+    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgb8Pixel, Rgba8Pixel,
+    SharedPixelBuffer, SharedString,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -23,6 +24,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use worker::{Browse, Event, Settings, Task};
 
 slint::include_modules!();
@@ -216,6 +218,27 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_add_folder, |app| app.choose_sources(true));
     on!(on_add_files, |app| app.choose_sources(false));
     on!(on_remove_source, |app, index| app.remove_source(index));
+    on!(on_open_source, |app, index| {
+        if let Some(path) = app.settings.borrow().sources.get(index as usize) {
+            app.reveal_path(path);
+        }
+    });
+    on!(on_copy_source_path, |app, path| {
+        match platform::copy_path(path.as_str()) {
+            Ok(()) => true,
+            Err(error) => {
+                app.ui().set_status(error.to_string().into());
+                false
+            }
+        }
+    });
+    on!(on_fit_source_path, |app, path, width| {
+        let ui = app.ui();
+        fit_source_path(path.as_str(), width, |text| {
+            ui.invoke_measure_source_path(text.into())
+        })
+        .into()
+    });
     on!(on_refresh, |app| app.scan());
     on!(on_cancel_read, |app| app.cancel_read());
     on!(on_recursion_changed, |app| {
@@ -346,6 +369,55 @@ struct Controller {
     update_poll: slint::Timer,
 }
 
+fn fit_source_path(path: &str, available: f32, measure: impl Fn(&str) -> f32) -> String {
+    // Prefer keeping whole components near the drive and destination.
+    let separators: Vec<_> = path
+        .match_indices(['\\', '/'])
+        .map(|(index, _)| index)
+        .collect();
+    for (head_separator, tail_components) in [(1, 2), (0, 2), (0, 1)] {
+        if let Some((&head, &tail)) = separators
+            .get(head_separator)
+            .zip(separators.iter().rev().nth(tail_components - 1))
+            && head + 1 < tail
+        {
+            let shortened = format!("{}…{}", &path[..=head], &path[tail..]);
+            if measure(&shortened) <= available {
+                return shortened;
+            }
+        }
+    }
+
+    // A single component can itself be too wide. Keep more of the destination
+    // than the prefix and cut only between complete graphemes.
+    let boundaries: Vec<_> = path
+        .grapheme_indices(true)
+        .map(|(index, _)| index)
+        .chain([path.len()])
+        .collect();
+    let count = boundaries.len() - 1;
+    let mut best = String::from("…");
+    let mut low = 1;
+    let mut high = count.saturating_sub(1);
+    while low <= high {
+        let kept = (low + high) / 2;
+        let head = kept.div_ceil(3);
+        let tail = kept - head;
+        let shortened = format!(
+            "{}…{}",
+            &path[..boundaries[head]],
+            &path[boundaries[count - tail]..]
+        );
+        if measure(&shortened) <= available {
+            best = shortened;
+            low = kept + 1;
+        } else {
+            high = kept - 1;
+        }
+    }
+    best
+}
+
 impl Controller {
     fn ui(&self) -> MainWindow {
         self.ui
@@ -368,10 +440,24 @@ impl Controller {
                     .into()
             })
             .collect();
+        let paths: Vec<SharedString> = settings
+            .sources
+            .iter()
+            .map(|source| {
+                let absolute = std::path::absolute(source).ok();
+                absolute
+                    .as_deref()
+                    .unwrap_or(source)
+                    .to_string_lossy()
+                    .as_ref()
+                    .into()
+            })
+            .collect();
         let index = ui
             .get_source_index()
             .clamp(0, names.len().saturating_sub(1) as i32);
         ui.set_sources(ModelRc::from(names.as_slice()));
+        ui.set_source_paths(ModelRc::from(paths.as_slice()));
         ui.set_source_index(index);
     }
 

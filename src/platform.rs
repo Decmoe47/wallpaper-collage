@@ -160,6 +160,16 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     } else {
         name
     };
+    if path.is_dir() {
+        let result = shell_execute("explore", &name);
+        return if result > 32 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "无法打开资源管理器（错误 {result}）"
+            )))
+        };
+    }
     let initialized = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
     if initialized >= 0 {
         let mut item = null_mut();
@@ -198,14 +208,13 @@ pub fn reveal(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn open_url(url: &str) -> io::Result<()> {
+fn shell_execute(operation: &str, target: &[u16]) -> isize {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let operation = wide("open");
-    let target = wide(url);
+    let operation = wide(operation);
     // Values above SE_ERR_* (32) are shell handles; below means the launch failed.
-    let result = unsafe {
+    (unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             operation.as_ptr(),
@@ -214,7 +223,12 @@ pub fn open_url(url: &str) -> io::Result<()> {
             std::ptr::null(),
             SW_SHOWNORMAL,
         )
-    } as isize;
+    }) as isize
+}
+
+#[cfg(windows)]
+pub fn open_url(url: &str) -> io::Result<()> {
+    let result = shell_execute("open", &wide(url));
     if result > 32 {
         Ok(())
     } else {
@@ -222,6 +236,13 @@ pub fn open_url(url: &str) -> io::Result<()> {
             "无法在浏览器中打开下载页面（错误 {result}）"
         )))
     }
+}
+
+#[cfg(windows)]
+pub fn copy_path(path: &str) -> io::Result<()> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(path))
+        .map_err(|error| io::Error::other(format!("无法复制路径：{error}")))
 }
 
 #[cfg(windows)]
@@ -298,6 +319,11 @@ pub fn set_startup(_enabled: bool) -> io::Result<()> {
 #[cfg(not(windows))]
 pub fn reveal(_path: &Path) -> io::Result<()> {
     Err(io::Error::other("仅 Windows 支持资源管理器定位"))
+}
+
+#[cfg(not(windows))]
+pub fn copy_path(_path: &str) -> io::Result<()> {
+    Err(io::Error::other("仅 Windows 支持复制路径"))
 }
 
 #[cfg(not(windows))]
