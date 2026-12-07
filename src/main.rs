@@ -10,8 +10,7 @@ mod worker;
 
 use render::{Format, Options, PreviewTile};
 use slint::{
-    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgb8Pixel, Rgba8Pixel,
-    SharedPixelBuffer, SharedString,
+    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -25,7 +24,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use worker::{Browse, Event, Settings, Task};
+use worker::{Browse, Event, ExclusionFilter, Settings, Task};
 
 slint::include_modules!();
 
@@ -218,6 +217,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_add_folder, |app| app.choose_sources(true));
     on!(on_add_files, |app| app.choose_sources(false));
     on!(on_remove_source, |app, index| app.remove_source(index));
+    on!(on_toggle_source, |app, index| app.toggle_source(index));
     on!(on_open_source, |app, index| {
         if let Some(path) = app.settings.borrow().sources.get(index as usize) {
             app.reveal_path(path);
@@ -251,8 +251,8 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_open_page, |app, page| app.open_page(page));
     on!(on_toggle_photo, |app, index| app.toggle_photo(index));
     on!(on_reveal_library_photo, |app, index| {
-        if let Some(path) = app.photos.borrow().get(index as usize) {
-            app.reveal_path(path);
+        if let Some(photo) = app.photos.borrow().get(index as usize) {
+            app.reveal_path(&photo.path);
         }
     });
     on!(on_regenerate, |app| {
@@ -343,6 +343,11 @@ fn main() -> Result<(), slint::PlatformError> {
     slint::run_event_loop_until_quit()
 }
 
+struct LibraryPhoto {
+    path: PathBuf,
+    excluded_by_folder: bool,
+}
+
 struct Controller {
     ui: slint::Weak<MainWindow>,
     tray: WallpaperTray,
@@ -353,7 +358,7 @@ struct Controller {
     update_results: Receiver<UpdateResult>,
     update_checking: Cell<bool>,
     settings: RefCell<Settings>,
-    photos: RefCell<Vec<PathBuf>>,
+    photos: RefCell<Vec<LibraryPhoto>>,
     preview_tiles: RefCell<Vec<PreviewTile>>,
     hidden: Cell<bool>,
     loaded: Cell<bool>,
@@ -479,36 +484,36 @@ impl Controller {
     fn show_sources(&self) {
         let ui = self.ui();
         let settings = self.settings.borrow();
-        let names: Vec<_> = settings
-            .sources
-            .iter()
-            .map(|source| {
-                source
-                    .file_name()
-                    .unwrap_or(source.as_os_str())
-                    .to_string_lossy()
-                    .as_ref()
-                    .into()
-            })
-            .collect();
-        let paths: Vec<SharedString> = settings
-            .sources
-            .iter()
-            .map(|source| {
-                let absolute = std::path::absolute(source).ok();
-                absolute
+        let mut names = Vec::with_capacity(settings.sources.len());
+        let mut details = Vec::with_capacity(settings.sources.len());
+        for source in &settings.sources {
+            let disabled = settings.disabled_folders.contains(source);
+            let name = source
+                .file_name()
+                .unwrap_or(source.as_os_str())
+                .to_string_lossy();
+            names.push(if disabled {
+                format!("{name}（已禁用）").into()
+            } else {
+                name.as_ref().into()
+            });
+            let absolute = std::path::absolute(source).ok();
+            details.push(SourceInfo {
+                path: absolute
                     .as_deref()
                     .unwrap_or(source)
                     .to_string_lossy()
                     .as_ref()
-                    .into()
-            })
-            .collect();
+                    .into(),
+                folder: disabled || source.is_dir(),
+                disabled,
+            });
+        }
         let index = ui
             .get_source_index()
             .clamp(0, names.len().saturating_sub(1) as i32);
         ui.set_sources(ModelRc::from(names.as_slice()));
-        ui.set_source_paths(ModelRc::from(paths.as_slice()));
+        ui.set_source_details(ModelRc::from(details.as_slice()));
         ui.set_source_index(index);
     }
 
@@ -569,10 +574,15 @@ impl Controller {
                         ui.set_status(status.into());
                     }
                 }
-                Ok(Event::ScanCancelled { sources, recursive }) => {
+                Ok(Event::ScanCancelled {
+                    sources,
+                    disabled_folders,
+                    recursive,
+                }) => {
                     {
                         let mut settings = self.settings.borrow_mut();
                         settings.sources = sources;
+                        settings.disabled_folders = disabled_folders;
                         settings.recursive = recursive;
                     }
                     ui.set_recursive(recursive);
@@ -592,8 +602,15 @@ impl Controller {
                     ready,
                     skipped,
                 }) => {
-                    self.photos
-                        .replace(photos.iter().map(|photo| photo.path.clone()).collect());
+                    self.photos.replace(
+                        photos
+                            .iter()
+                            .map(|photo| LibraryPhoto {
+                                path: photo.path.clone(),
+                                excluded_by_folder: photo.excluded_by_folder,
+                            })
+                            .collect(),
+                    );
                     let mut entries = Vec::new();
                     let displayed = photos.len();
                     for (index, photo) in photos.into_iter().enumerate() {
@@ -617,6 +634,7 @@ impl Controller {
                             name: photo.name.into(),
                             thumbnail,
                             excluded: photo.excluded,
+                            excluded_by_folder: photo.excluded_by_folder,
                             row: (index / 6) as i32,
                             column: (index % 6) as i32,
                         });
@@ -725,7 +743,11 @@ impl Controller {
         (ui.get_screen_page() == 1 && !self.hidden.get()).then(|| Browse {
             page: page.max(0) as usize,
             query: ui.get_library_query().to_string(),
-            excluded_only: ui.get_library_excluded_only(),
+            exclusion: match ui.get_library_exclusion_filter() {
+                1 => ExclusionFilter::Excluded,
+                2 => ExclusionFilter::Included,
+                _ => ExclusionFilter::All,
+            },
         })
     }
 
@@ -1159,17 +1181,42 @@ impl Controller {
         if index < 0 || index as usize >= settings.sources.len() {
             return;
         }
-        settings.sources.remove(index as usize);
+        let source = settings.sources.remove(index as usize);
+        settings.disabled_folders.remove(&source);
         drop(settings);
         self.show_sources();
         self.scan();
     }
 
-    fn toggle_photo(self: &Rc<Self>, index: i32) {
-        let Some(path) = self.photos.borrow().get(index as usize).cloned() else {
+    fn toggle_source(self: &Rc<Self>, index: i32) {
+        if self.ui().get_busy() {
+            return;
+        }
+        let mut settings = self.settings.borrow_mut();
+        let Some(source) = settings.sources.get(index as usize).cloned() else {
             return;
         };
-        self.change_exclusion(path);
+        if !settings.disabled_folders.remove(&source) {
+            if !source.is_dir() {
+                return;
+            }
+            settings.disabled_folders.insert(source);
+        }
+        drop(settings);
+        self.show_sources();
+        self.generate();
+    }
+
+    fn toggle_photo(self: &Rc<Self>, index: i32) {
+        let photos = self.photos.borrow();
+        let Some(photo) = photos
+            .get(index as usize)
+            .filter(|photo| !photo.excluded_by_folder)
+        else {
+            return;
+        };
+        self.change_exclusion(photo.path.clone());
+        drop(photos);
         self.generate();
     }
 
