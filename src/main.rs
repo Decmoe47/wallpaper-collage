@@ -370,52 +370,103 @@ struct Controller {
 }
 
 fn fit_source_path(path: &str, available: f32, measure: impl Fn(&str) -> f32) -> String {
-    // Prefer keeping whole components near the drive and destination.
-    let separators: Vec<_> = path
-        .match_indices(['\\', '/'])
-        .map(|(index, _)| index)
-        .collect();
-    for (head_separator, tail_components) in [(1, 2), (0, 2), (0, 1)] {
-        if let Some((&head, &tail)) = separators
-            .get(head_separator)
-            .zip(separators.iter().rev().nth(tail_components - 1))
-            && head + 1 < tail
-        {
-            let shortened = format!("{}…{}", &path[..=head], &path[tail..]);
-            if measure(&shortened) <= available {
-                return shortened;
-            }
-        }
+    if measure(path) <= available {
+        return path.to_string();
     }
 
-    // A single component can itself be too wide. Keep more of the destination
-    // than the prefix and cut only between complete graphemes.
     let boundaries: Vec<_> = path
         .grapheme_indices(true)
         .map(|(index, _)| index)
         .chain([path.len()])
         .collect();
-    let count = boundaries.len() - 1;
-    let mut best = String::from("…");
-    let mut low = 1;
-    let mut high = count.saturating_sub(1);
-    while low <= high {
-        let kept = (low + high) / 2;
-        let head = kept.div_ceil(3);
-        let tail = kept - head;
-        let shortened = format!(
-            "{}…{}",
-            &path[..boundaries[head]],
-            &path[boundaries[count - tail]..]
-        );
-        if measure(&shortened) <= available {
-            best = shortened;
-            low = kept + 1;
-        } else {
-            high = kept - 1;
+    let separators: Vec<_> = path
+        .match_indices(['\\', '/'])
+        .map(|(index, _)| index)
+        .collect();
+    let render = |head: usize, tail: usize| format!("{}…{}", &path[..head], &path[tail..]);
+
+    // Keep whole leading and trailing components, trying every pairing instead
+    // of returning the first one that happens to fit.
+    let mut best: Option<(usize, usize)> = None;
+    for &separator in &separators {
+        let mut head = separator + 1;
+        let start = separators.partition_point(|&tail| tail <= head);
+        let tails = &separators[start..];
+        let Some((&last, rest)) = tails.split_last() else {
+            break;
+        };
+        if measure(&render(head, last)) > available {
+            continue;
+        }
+        let (mut low, mut high) = (0, rest.len());
+        while low < high {
+            let middle = (low + high) / 2;
+            if measure(&render(head, rest[middle])) <= available {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        let mut tail = rest.get(low).copied().unwrap_or(last);
+
+        let first = boundaries.partition_point(|&boundary| boundary <= head);
+        let last = boundaries.partition_point(|&boundary| boundary < tail);
+        let (mut low, mut high) = (first, last);
+        while low < high {
+            let middle = (low + high) / 2;
+            if measure(&render(boundaries[middle], tail)) <= available {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low > first {
+            head = boundaries[low - 1];
+        }
+
+        let first = boundaries.partition_point(|&boundary| boundary <= head);
+        let (mut low, mut high) = (first, last);
+        while low < high {
+            let middle = (low + high) / 2;
+            if measure(&render(head, boundaries[middle])) <= available {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        tail = boundaries[low.min(last)];
+
+        if best.is_none_or(|(kept_head, kept_tail)| {
+            path[..kept_head].chars().count() + path[kept_tail..].chars().count()
+                < path[..head].chars().count() + path[tail..].chars().count()
+        }) {
+            best = Some((head, tail));
         }
     }
-    best
+
+    let Some((head, tail)) = best else {
+        // A single component is wider than the row. Keep more of the
+        // destination than the prefix, cutting only between graphemes.
+        let count = boundaries.len() - 1;
+        let mut best = String::from("…");
+        let mut low = 1;
+        let mut high = count.saturating_sub(1);
+        while low <= high {
+            let kept = (low + high) / 2;
+            let head = kept.div_ceil(3);
+            let tail = kept - head;
+            let shortened = render(boundaries[head], boundaries[count - tail]);
+            if measure(&shortened) <= available {
+                best = shortened;
+                low = kept + 1;
+            } else {
+                high = kept - 1;
+            }
+        }
+        return best;
+    };
+
+    render(head, tail)
 }
 
 impl Controller {
@@ -1253,5 +1304,116 @@ impl Controller {
     #[cfg(not(windows))]
     fn save(self: &Rc<Self>) {
         self.ui().set_status("导出对话框仅在 Windows 上可用".into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_source_path;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    fn width(text: &str) -> f32 {
+        text.graphemes(true)
+            .map(|grapheme| {
+                if grapheme.chars().all(|character| character.is_ascii()) {
+                    6.0
+                } else {
+                    12.0
+                }
+            })
+            .sum()
+    }
+
+    fn assert_elision_of(path: &str, fitted: &str, available: f32) {
+        assert!(
+            width(fitted) <= available,
+            "{fitted:?} is wider than {available}"
+        );
+        let Some(index) = fitted.find('…') else {
+            assert_eq!(fitted, path);
+            return;
+        };
+        let head = &fitted[..index];
+        let tail = &fitted[index + '…'.len_utf8()..];
+        assert!(path.starts_with(head), "{fitted:?} keeps a leading slice");
+        assert!(path.ends_with(tail), "{fitted:?} keeps a trailing slice");
+        assert!(
+            head.len() + tail.len() < path.len(),
+            "{fitted:?} elides nothing"
+        );
+        let boundaries: Vec<_> = path
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .chain([path.len()])
+            .collect();
+        assert!(boundaries.binary_search(&head.len()).is_ok());
+        assert!(boundaries.binary_search(&(path.len() - tail.len())).is_ok());
+    }
+
+    const LONG: &str = r"C:\Users\Alice\Pictures\三次元\表\2026年\1~7月";
+
+    #[test]
+    fn keeps_whole_path_when_it_fits() {
+        let fitted = fit_source_path(LONG, width(LONG), width);
+        assert_eq!(fitted, LONG);
+    }
+
+    #[test]
+    fn uses_the_space_left_by_whole_components() {
+        let expected = r"C:\Users\Alice\Pictures\…\2026年\1~7月";
+        let fitted = fit_source_path(LONG, width(expected), width);
+        assert_eq!(fitted, expected);
+    }
+
+    #[test]
+    fn keeps_leading_and_trailing_components_when_narrow() {
+        let expected = r"C:\…\1~7月";
+        let fitted = fit_source_path(LONG, width(expected), width);
+        assert_eq!(fitted, expected);
+    }
+
+    #[test]
+    fn shortens_a_long_component_from_its_middle() {
+        let path = r"C:\Users\Alice\Pictures\WallpapersAndScreenshotsBackup\2026年\1~7月";
+        let fitted = fit_source_path(path, 250.0, width);
+        assert_elision_of(path, &fitted, 250.0);
+        assert!(fitted.contains(r"Pictures\W"), "{fitted}");
+        assert!(fitted.ends_with(r"2026年\1~7月"), "{fitted}");
+    }
+
+    #[test]
+    fn never_splits_a_grapheme() {
+        let path = r"C:\图片\👨‍👩‍👧‍👦家庭\2026年\1~7月";
+        for available in (40..=320).step_by(10) {
+            let fitted = fit_source_path(path, available as f32, width);
+            assert_elision_of(path, &fitted, available as f32);
+        }
+    }
+
+    #[test]
+    fn fits_at_source_row_widths() {
+        let minimum_panel_width = fit_source_path(LONG, 149.0, width);
+        let maximum_panel_width = fit_source_path(LONG, 215.0, width);
+        assert_elision_of(LONG, &minimum_panel_width, 149.0);
+        assert_elision_of(LONG, &maximum_panel_width, 215.0);
+        assert!(
+            maximum_panel_width.chars().count() >= minimum_panel_width.chars().count(),
+            "{maximum_panel_width:?} at 215px shows less than {minimum_panel_width:?} at 149px"
+        );
+    }
+
+    #[test]
+    fn shows_more_path_in_a_wider_row() {
+        let mut previous = 0;
+        for available in (30..=300).step_by(5) {
+            let fitted = fit_source_path(LONG, available as f32, width);
+            assert_elision_of(LONG, &fitted, available as f32);
+            let kept = fitted.chars().count();
+            assert!(
+                kept >= previous,
+                "{fitted:?} at {available} shows less than before"
+            );
+            previous = kept;
+        }
     }
 }
