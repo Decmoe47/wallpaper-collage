@@ -16,7 +16,11 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
-    sync::mpsc::{Receiver, Sender, TryRecvError, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, TryRecvError, channel},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use worker::{Browse, Event, Settings, Task};
@@ -26,12 +30,102 @@ slint::include_modules!();
 type UpdateResult = Result<Option<update::Version>, String>;
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const DATA_SUBDIRECTORY: &str = "WallpaperCollage";
 
 fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(windows)]
+fn import_legacy_data(
+    data: &std::path::Path,
+    legacy_directories: impl IntoIterator<Item = PathBuf>,
+) -> std::io::Result<()> {
+    use std::{fs, io::ErrorKind};
+
+    let settings_path = data.join("settings.json");
+    match settings_path.symlink_metadata() {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    for legacy in legacy_directories {
+        let Ok(settings) = catalog::read_json::<Settings>(&legacy.join("settings.json")) else {
+            continue;
+        };
+        catalog::write_json(&settings_path, &settings)?;
+        let index = data.join(catalog::METADATA_FILENAME);
+        if index
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        {
+            // An unreadable or missing legacy index can be rebuilt by the next scan.
+            let _ = fs::copy(legacy.join(catalog::METADATA_FILENAME), index);
+        }
+        break;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn imports_legacy_data_once_without_replacing_default_data() {
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!(
+        "wallpaper-data-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let default = root.join("default");
+    let legacy = root.join("legacy");
+    let settings = Settings {
+        close_to_tray: true,
+        ..Settings::default()
+    };
+    let legacy_settings = legacy.join("settings.json");
+    catalog::write_json(&legacy_settings, &settings).unwrap();
+    let legacy_index = legacy.join(catalog::METADATA_FILENAME);
+    fs::write(&legacy_index, "{}").unwrap();
+
+    import_legacy_data(&default, [root.join("missing"), legacy.clone()]).unwrap();
+    let settings_path = default.join("settings.json");
+    let index_path = default.join(catalog::METADATA_FILENAME);
+    let imported = catalog::read_json::<Settings>(&settings_path).unwrap();
+    assert!(imported.close_to_tray);
+    assert_eq!(
+        fs::read(&legacy_index).unwrap(),
+        fs::read(&index_path).unwrap()
+    );
+
+    catalog::write_json(
+        &settings_path,
+        &Settings {
+            close_to_tray: false,
+            ..imported
+        },
+    )
+    .unwrap();
+    fs::write(&legacy_index, "{ }").unwrap();
+    import_legacy_data(&default, [legacy]).unwrap();
+    assert!(
+        !catalog::read_json::<Settings>(&settings_path)
+            .unwrap()
+            .close_to_tray
+    );
+    assert_eq!(fs::read_to_string(index_path).unwrap(), "{}");
+    assert!(
+        catalog::read_json::<Settings>(&legacy_settings)
+            .unwrap()
+            .close_to_tray
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -41,12 +135,17 @@ fn main() -> Result<(), slint::PlatformError> {
         .select()?;
     let data = std::env::var_os("LOCALAPPDATA")
         .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("WallpaperCollage");
+        .join(DATA_SUBDIRECTORY);
     #[cfg(windows)]
-    let _instance = match platform::instance_lock(&data) {
-        Ok(file) => Some(file),
+    let (_instance, storage_warning) = match platform::instance_lock(&data) {
+        Ok(file) => (
+            Some(file),
+            import_legacy_data(&data, platform::legacy_data_directories())
+                .err()
+                .map(|error| format!("无法导入旧设置 · {error}")),
+        ),
         Err(error) if error.raw_os_error() == Some(32) => return Ok(()),
-        Err(_) => None,
+        Err(error) => (None, Some(format!("无法写入默认数据目录 · {error}"))),
     };
     let mut settings: Settings =
         catalog::read_json(&data.join("settings.json")).unwrap_or_default();
@@ -55,14 +154,19 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ui = MainWindow::new()?;
     ui.set_app_version(version::DISPLAY.into());
+    #[cfg(windows)]
+    if let Some(warning) = storage_warning {
+        ui.set_status(warning.into());
+    }
     let starting_hidden = std::env::args_os().any(|arg| arg == "--tray");
-    let (tasks, events) = worker::start(data, settings.clone());
+    let (tasks, events, stop_reading) = worker::start(data, settings.clone());
     let (update_tasks, update_results) = channel();
     let controller = Rc::new(Controller {
         ui: ui.as_weak(),
         tray: WallpaperTray::new()?,
         tasks,
         events,
+        stop_reading,
         update_tasks,
         update_results,
         update_checking: Cell::new(false),
@@ -72,6 +176,7 @@ fn main() -> Result<(), slint::PlatformError> {
         hidden: Cell::new(starting_hidden),
         loaded: Cell::new(false),
         refresh_on_restore: Cell::new(false),
+        browse_on_finish: Cell::new(false),
         scheduled_in_progress: Cell::new(false),
         quit_pending: Cell::new(false),
         seed: Cell::new(
@@ -112,6 +217,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_add_files, |app| app.choose_sources(false));
     on!(on_remove_source, |app, index| app.remove_source(index));
     on!(on_refresh, |app| app.scan());
+    on!(on_cancel_read, |app| app.cancel_read());
     on!(on_recursion_changed, |app| {
         app.settings.borrow_mut().recursive = app.ui().get_recursive();
         app.scan();
@@ -219,6 +325,7 @@ struct Controller {
     tray: WallpaperTray,
     tasks: Sender<Task>,
     events: Receiver<Event>,
+    stop_reading: Arc<AtomicBool>,
     update_tasks: Sender<UpdateResult>,
     update_results: Receiver<UpdateResult>,
     update_checking: Cell<bool>,
@@ -228,6 +335,7 @@ struct Controller {
     hidden: Cell<bool>,
     loaded: Cell<bool>,
     refresh_on_restore: Cell<bool>,
+    browse_on_finish: Cell<bool>,
     scheduled_in_progress: Cell<bool>,
     quit_pending: Cell<bool>,
     seed: Cell<u64>,
@@ -286,11 +394,14 @@ impl Controller {
         if ui.get_busy() {
             return;
         }
+        let reading = task.can_stop_reading();
+        self.stop_reading.store(false, Ordering::Relaxed);
         if self.tasks.send(task).is_err() {
             ui.set_status("图片处理线程已经停止".into());
             return;
         }
         ui.set_busy(true);
+        ui.set_reading(reading);
         ui.set_status(status.into());
         let controller = Rc::downgrade(self);
         self.timer.start(
@@ -304,10 +415,37 @@ impl Controller {
         );
     }
 
+    fn cancel_read(&self) {
+        let ui = self.ui();
+        if ui.get_reading() && !self.stop_reading.swap(true, Ordering::Relaxed) {
+            ui.set_cancel_pending(true);
+            ui.set_status("正在停止读取…".into());
+        }
+    }
+
     fn receive(self: &Rc<Self>) {
         let ui = self.ui();
         loop {
             match self.events.try_recv() {
+                Ok(Event::Progress(status)) => {
+                    if !ui.get_cancel_pending() {
+                        ui.set_status(status.into());
+                    }
+                }
+                Ok(Event::ScanCancelled { sources, recursive }) => {
+                    {
+                        let mut settings = self.settings.borrow_mut();
+                        settings.sources = sources;
+                        settings.recursive = recursive;
+                    }
+                    ui.set_recursive(recursive);
+                    self.show_sources();
+                    if self.scheduled_in_progress.replace(false) {
+                        self.show_schedule_result(worker::READ_CANCELLED);
+                    }
+                    ui.set_status(worker::READ_CANCELLED.into());
+                    ui.set_busy(false);
+                }
                 Ok(Event::Library {
                     photos,
                     page,
@@ -429,10 +567,18 @@ impl Controller {
         }
         if !ui.get_busy() {
             self.timer.stop();
+            ui.set_reading(false);
+            ui.set_cancel_pending(false);
+            let cancelled = self.stop_reading.load(Ordering::Relaxed);
+            let browse = self.browse_on_finish.replace(false);
             if self.quit_pending.get() {
                 let _ = slint::quit_event_loop();
-            } else if !self.hidden.get() && self.refresh_on_restore.replace(false) {
-                self.restore_preview();
+            } else if !self.hidden.get() && !cancelled {
+                if self.refresh_on_restore.replace(false) {
+                    self.restore_preview();
+                } else if browse {
+                    self.browse(ui.get_page());
+                }
             }
         }
     }
@@ -454,12 +600,16 @@ impl Controller {
 
     fn open_page(self: &Rc<Self>, page: i32) {
         let ui = self.ui();
-        if ui.get_screen_page() == page || ui.get_busy() {
+        if ui.get_screen_page() == page {
             return;
         }
         ui.set_screen_page(page);
         if page == 1 {
-            self.browse(ui.get_page());
+            if ui.get_busy() {
+                self.browse_on_finish.set(true);
+            } else {
+                self.browse(ui.get_page());
+            }
         } else {
             self.photos.borrow_mut().clear();
             ui.set_photos(ModelRc::default());
@@ -800,7 +950,7 @@ impl Controller {
         self.hidden.set(false);
         self.release_timer.stop();
         let _ = self.tray.hide();
-        if !self.loaded.get() || self.refresh_on_restore.get() || ui.get_busy() {
+        if !self.loaded.get() || self.refresh_on_restore.get() {
             ui.set_screen_page(0);
             if ui.get_busy() {
                 self.refresh_on_restore.set(true);
@@ -822,7 +972,11 @@ impl Controller {
     fn request_quit(&self) {
         self.quit_pending.set(true);
         self.schedule_timer.stop();
-        if !self.ui().get_busy() {
+        let ui = self.ui();
+        if ui.get_reading() {
+            self.stop_reading.store(true, Ordering::Relaxed);
+        }
+        if !ui.get_busy() || ui.get_reading() {
             let _ = slint::quit_event_loop();
         }
     }
@@ -835,7 +989,7 @@ impl Controller {
                 seed: self.seed.get(),
                 browse: self.browse_request(0),
             },
-            "正在扫描图片来源…",
+            "正在读取图片来源…",
         );
     }
 

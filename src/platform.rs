@@ -12,6 +12,66 @@ const STARTUP_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const STARTUP_NAME: &str = "WallpaperCollage";
 
 #[cfg(windows)]
+const STORAGE_KEY: &str = "Software\\WallpaperCollage";
+#[cfg(windows)]
+const STORAGE_VALUE: &str = "DataDirectory";
+
+#[cfg(windows)]
+pub fn legacy_data_directories() -> impl Iterator<Item = std::path::PathBuf> {
+    let profile = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|directory| {
+            directory
+                .join("WallpaperCollage")
+                .join("data-location.json")
+        });
+    let exe_directory = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned));
+    let sidecar = exe_directory
+        .as_ref()
+        .map(|directory| directory.join("WallpaperCollage-location.json"));
+    profile
+        .into_iter()
+        .chain(sidecar)
+        .filter_map(|file| read_data_location(&file))
+        .chain(std::iter::once_with(registry_data_directory).flatten())
+        .chain(exe_directory.map(|directory| directory.join("WallpaperCollage-data")))
+}
+
+#[cfg(windows)]
+fn read_data_location(file: &Path) -> Option<std::path::PathBuf> {
+    let path: std::path::PathBuf = crate::catalog::read_json(file).ok()?;
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(windows)]
+fn registry_data_directory() -> Option<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::null_mut};
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+
+    let mut value = vec![0u16; 32_768];
+    let mut bytes = (value.len() * size_of::<u16>()) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(STORAGE_KEY).as_ptr(),
+            wide(STORAGE_VALUE).as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let end = value.iter().position(|&unit| unit == 0)?;
+    let path = PathBuf::from(OsString::from_wide(&value[..end]));
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(windows)]
 pub fn startup_enabled() -> bool {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     let mut size = 0;

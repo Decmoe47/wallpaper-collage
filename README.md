@@ -34,6 +34,8 @@
 
 图片库中可以搜索文件名，也可以排除不想参与拼贴的图片。排除记录会保存在本地设置中。
 
+Windows 将设置和图片索引保存在 `%LOCALAPPDATA%\WallpaperCollage`，移动或替换 exe 后可以继续使用这些数据。
+
 ## 构建
 
 项目使用 Rust 和 Slint。构建 Windows 版本需要 Rust MSVC 工具链、Visual Studio C++ 生成工具及 Windows SDK。

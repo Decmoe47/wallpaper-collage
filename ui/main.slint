@@ -291,6 +291,8 @@ export component MainWindow inherits Window {
     in property <image> preview;
     in property <bool> has-preview;
     in property <bool> busy;
+    in property <bool> reading;
+    in property <bool> cancel-pending;
     in property <bool> has-assets;
     in property <string> status: "就绪";
     in property <string> library-summary: "0 张";
@@ -372,6 +374,7 @@ export component MainWindow inherits Window {
     callback add-folder();
     callback add-files();
     callback refresh();
+    callback cancel-read();
     callback remove-source(int);
     callback recursion-changed();
     callback toggle-photo(int);
@@ -435,23 +438,23 @@ export component MainWindow inherits Window {
                 NavItem {
                     label: "首页"; collapsed: root.sidebar-collapsed; selected: root.screen-page == 0;
                     glyph: "M3 11l9-7 9 7 M5 10v10h5v-6h4v6h5V10";
-                    enabled: !root.busy; pressed => { root.open-page(0); }
+                    pressed => { root.open-page(0); }
                 }
                 NavItem {
                     label: "图片库"; collapsed: root.sidebar-collapsed; selected: root.screen-page == 1;
                     glyph: "M3 5h18v14H3z M3 16l5-5 4 4 3-3 6 6 M14 9h2";
-                    enabled: !root.busy; pressed => { root.open-page(1); }
+                    pressed => { root.open-page(1); }
                 }
                 NavItem {
                     label: "设置"; collapsed: root.sidebar-collapsed; selected: root.screen-page == 2;
                     glyph: "M4 6h7m4 0h5M4 12h3m4 0h9M4 18h10m4 0h2M11 4h4v4h-4zM7 10h4v4H7zM14 16h4v4h-4z";
-                    enabled: !root.busy; pressed => { root.open-page(2); }
+                    pressed => { root.open-page(2); }
                 }
                 NavItem {
                     label: "关于"; collapsed: root.sidebar-collapsed; selected: root.screen-page == 3;
                     badge: root.update-available;
                     glyph: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18 M12 11v6 M12 7v1";
-                    enabled: !root.busy; pressed => { root.open-page(3); }
+                    pressed => { root.open-page(3); }
                 }
             }
         }
@@ -694,19 +697,6 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                HorizontalLayout {
-                    height: 28px;
-                    padding-right: 17px;
-                    padding-left: 17px;
-                    alignment: end;
-                    spacing: 7px;
-                    Rectangle {
-                        width: 7px; height: 7px; border-radius: 4px;
-                        y: (parent.height - self.height) / 2;
-                        background: root.busy ? #b08344 : #6c9478;
-                    }
-                    Detail { text: root.status; max-width: 520px; }
-                }
             }
             if root.screen-page == 1: VerticalLayout {
                 padding: 22px; spacing: 12px;
@@ -860,6 +850,27 @@ export component MainWindow inherits Window {
                         }
                         if root.update-status != "": Detail { text: root.update-status; }
                     }
+                }
+            }
+            HorizontalLayout {
+                height: root.reading ? 40px : 28px;
+                padding-right: 17px;
+                padding-left: 17px;
+                alignment: end;
+                spacing: 7px;
+                Rectangle {
+                    width: 7px; height: 7px; border-radius: 4px;
+                    y: (parent.height - self.height) / 2;
+                    background: root.busy ? #b08344 : #6c9478;
+                }
+                Detail { text: root.status; max-width: 520px; }
+                if root.reading: Action {
+                    label: "停止读取";
+                    enabled: !root.cancel-pending;
+                    width: 90px;
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    pressed => { root.cancel-read(); }
                 }
             }
         }

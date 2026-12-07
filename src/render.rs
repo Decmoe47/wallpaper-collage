@@ -13,7 +13,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -195,7 +195,11 @@ impl Composition {
         )
     }
 
-    pub fn render(&self, mut cache: Option<&mut Thumbnails>) -> Result<RgbImage, RenderError> {
+    pub fn render(
+        &self,
+        mut cache: Option<&mut Thumbnails>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<RgbImage, RenderError> {
         let options = self.options;
         let preview = cache.is_some();
         let ratio = if preview {
@@ -216,6 +220,12 @@ impl Composition {
             source: crop,
         } in &self.tiles
         {
+            if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                return Err(RenderError {
+                    path: asset.path.clone(),
+                    message: "已停止读取图片".into(),
+                });
+            }
             let x = scale(rect.x);
             let y = scale(rect.y);
             let w = scale(rect.x + rect.w) - x;
