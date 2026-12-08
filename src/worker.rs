@@ -1,5 +1,6 @@
 use crate::{
     catalog::{self, Catalog, PAGE_SIZE, Thumbnails},
+    current_output::{self, CurrentOutput},
     platform,
     render::{self, Composition, Format, Options, PreviewTile},
 };
@@ -10,9 +11,9 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -28,6 +29,8 @@ pub struct Settings {
     pub options: Options,
     pub format: Format,
     pub schedule: Schedule,
+    #[serde(alias = "current_links")]
+    pub current_output: CurrentOutput,
     pub close_to_tray: bool,
     pub last_update_check: Option<u64>,
 }
@@ -77,6 +80,7 @@ impl Default for Settings {
             options: options.sanitize(),
             format: Format::Png,
             schedule: Schedule::default(),
+            current_output: CurrentOutput::default(),
             close_to_tray: false,
             last_update_check: None,
         }
@@ -168,6 +172,11 @@ pub enum Event {
     },
     Finished(String),
     Scheduled(String),
+    OutputPending(u64),
+    OutputFinished {
+        id: u64,
+        error: Option<String>,
+    },
 }
 
 pub struct Photo {
@@ -187,16 +196,7 @@ pub fn start(
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
     thread::spawn(move || {
-        let mut worker = Worker {
-            catalog: Catalog::open(&data),
-            cache: Thumbnails::new(),
-            disabled_paths: Vec::new(),
-            unreadable: HashSet::new(),
-            composition: None,
-            settings,
-            data,
-            stop: worker_stop,
-        };
+        let mut worker = Worker::new(data, settings, worker_stop, events.clone());
         while let Ok(task) = queued.recv() {
             if !worker.run(task, &events) {
                 break;
@@ -208,18 +208,146 @@ pub fn start(
 
 pub const READ_CANCELLED: &str = "已停止读取图片";
 
+struct OutputJob {
+    id: u64,
+    options: CurrentOutput,
+    format: Format,
+    composition: Option<Arc<Composition>>,
+    rendered: Option<RgbImage>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct OutputQueue {
+    wake: SyncSender<()>,
+    pending: Arc<Mutex<Option<OutputJob>>>,
+    destination: Arc<Mutex<Option<PathBuf>>>,
+    last_job: Option<Arc<AtomicBool>>,
+    next_id: u64,
+    enabled: bool,
+}
+
+impl OutputQueue {
+    fn start(data: PathBuf, events: Sender<Event>) -> Self {
+        let (wake, requests) = sync_channel(1);
+        let pending = Arc::new(Mutex::new(None::<OutputJob>));
+        let destination = Arc::new(Mutex::new(None));
+        let jobs = Arc::clone(&pending);
+        let target = Arc::clone(&destination);
+        thread::spawn(move || {
+            while requests.recv().is_ok() {
+                let job = jobs.lock().unwrap().take();
+                if let Some(mut job) = job {
+                    let result = job.run(&data, &target);
+                    if !job.cancelled.load(Ordering::Relaxed) {
+                        let _ = events.send(Event::OutputFinished {
+                            id: job.id,
+                            error: result
+                                .err()
+                                .map(|error| format!("更新当前壁纸文件失败：{error}")),
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            wake,
+            pending,
+            destination,
+            last_job: None,
+            next_id: 0,
+            enabled: false,
+        }
+    }
+
+    fn submit(&self, job: Option<OutputJob>) {
+        if let Some(job) = job {
+            *self.pending.lock().unwrap() = Some(job);
+            // A queued wake already covers the newest request in the slot.
+            let _ = self.wake.try_send(());
+        }
+    }
+}
+
+impl OutputJob {
+    fn run(
+        &mut self,
+        data: &Path,
+        target: &Mutex<Option<PathBuf>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let (Some(directory), Some(composition)) = (&self.options.directory, &self.composition)
+        else {
+            current_output::clear(data)?;
+            *target.lock().unwrap() = None;
+            return Ok(());
+        };
+        let directory = directory.canonicalize()?;
+        let rendered = match self.rendered.take() {
+            Some(rendered) => rendered,
+            None => composition
+                .render(None, Some(&self.cancelled))
+                .map_err(|error| io::Error::other(error.message))?,
+        };
+        // Retain the previous files while the new full-size wallpaper is rendering.
+        {
+            let mut target = target.lock().unwrap();
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            *target = Some(directory.clone());
+        }
+        current_output::clear(data)?;
+        let sources = self
+            .options
+            .include_sources
+            .then(|| composition.source_paths())
+            .into_iter()
+            .flatten();
+        current_output::publish(
+            data,
+            &directory,
+            &rendered,
+            self.format,
+            self.options.mode,
+            sources,
+        )
+    }
+}
+
 struct Worker {
     catalog: Catalog,
     cache: Thumbnails,
     disabled_paths: Vec<PathBuf>,
     unreadable: HashSet<PathBuf>,
-    composition: Option<Composition>,
+    composition: Option<Arc<Composition>>,
     settings: Settings,
     data: PathBuf,
     stop: Arc<AtomicBool>,
+    output: OutputQueue,
 }
 
 impl Worker {
+    fn new(
+        data: PathBuf,
+        settings: Settings,
+        stop: Arc<AtomicBool>,
+        events: Sender<Event>,
+    ) -> Self {
+        Self {
+            catalog: Catalog::open(&data),
+            cache: Thumbnails::new(),
+            disabled_paths: Vec::new(),
+            unreadable: HashSet::new(),
+            composition: None,
+            settings,
+            stop,
+            output: OutputQueue::start(data.clone(), events),
+            data,
+        }
+    }
+
     fn run(&mut self, task: Task, events: &Sender<Event>) -> bool {
         match task {
             Task::Scan {
@@ -250,7 +378,10 @@ impl Worker {
                     append_write_error(status, "图片索引", index_write);
                     append_write_error(status, "设置", settings_write);
                 }
-                events.send(library).is_ok() && events.send(preview).is_ok()
+                let output = self.prepare_output(None, events);
+                let sent = events.send(library).is_ok() && events.send(preview).is_ok();
+                self.output.submit(output);
+                sent
             }
             Task::Browse(browse) => {
                 let library = self.library(Some(&browse));
@@ -270,16 +401,30 @@ impl Worker {
                 if let Event::Preview { status, .. } = &mut preview {
                     append_write_error(status, "设置", settings_write);
                 }
-                events.send(self.library(browse.as_ref())).is_ok() && events.send(preview).is_ok()
+                let output = self.prepare_output(None, events);
+                let sent = events.send(self.library(browse.as_ref())).is_ok()
+                    && events.send(preview).is_ok();
+                self.output.submit(output);
+                sent
             }
             Task::Store(settings) => {
+                let output_changed = settings.current_output != self.settings.current_output
+                    || (settings.current_output.directory.is_some()
+                        && settings.format != self.settings.format);
                 self.update_settings(settings);
                 let status = match self.save_settings() {
                     Ok(()) => "设置已保存".into(),
                     Err(error) => write_error("设置", &error),
                 };
-                events.send(self.library(None)).is_ok()
-                    && events.send(Event::Finished(status)).is_ok()
+                let output = if output_changed {
+                    self.prepare_output(None, events)
+                } else {
+                    None
+                };
+                let sent = events.send(self.library(None)).is_ok()
+                    && events.send(Event::Finished(status)).is_ok();
+                self.output.submit(output);
+                sent
             }
             Task::Release => {
                 self.cache.clear();
@@ -302,9 +447,11 @@ impl Worker {
                 };
                 self.update_settings(settings);
                 let _ = events.send(Event::Progress("正在定时生成壁纸…".into()));
-                let mut status = self.scheduled(seed);
+                let (mut status, rendered) = self.scheduled(seed);
                 append_write_error(&mut status, "图片索引", index_write);
-                if preview {
+                let output =
+                    rendered.and_then(|rendered| self.prepare_output(Some(rendered), events));
+                let sent = if preview {
                     let library = self.library(browse.as_ref());
                     let library = if self.stopped() {
                         self.library(None)
@@ -314,7 +461,9 @@ impl Worker {
                     events.send(library).is_ok() && events.send(self.render_preview(status)).is_ok()
                 } else {
                     events.send(Event::Scheduled(status)).is_ok()
-                }
+                };
+                self.output.submit(output);
+                sent
             }
             Task::Export(path, format) => {
                 let status = self
@@ -376,15 +525,26 @@ impl Worker {
 
     fn scan(&mut self, settings: &Settings, events: &Sender<Event>) -> Option<io::Result<()>> {
         let mut last_update = Instant::now();
-        let result =
-            self.catalog
-                .scan(&settings.sources, settings.recursive, &self.stop, |count| {
-                    if last_update.elapsed() >= Duration::from_millis(150) {
-                        let _ = events
-                            .send(Event::Progress(format!("正在读取图片… 已检查 {count} 项")));
-                        last_update = Instant::now();
-                    }
-                });
+        let generated_files: HashSet<_> = current_output::paths(&self.data).into_iter().collect();
+        let destination = &self.output.destination;
+        let result = self.catalog.scan(
+            &settings.sources,
+            settings.recursive,
+            |path| {
+                generated_files.contains(path)
+                    || current_output::generated_parent(path).is_some_and(|parent| {
+                        destination.lock().unwrap().as_deref() == Some(parent)
+                    })
+            },
+            &self.stop,
+            |count| {
+                if last_update.elapsed() >= Duration::from_millis(150) {
+                    let _ =
+                        events.send(Event::Progress(format!("正在读取图片… 已检查 {count} 项")));
+                    last_update = Instant::now();
+                }
+            },
+        );
         if result
             .as_ref()
             .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
@@ -408,6 +568,34 @@ impl Worker {
 
     fn save_settings(&self) -> std::io::Result<()> {
         catalog::write_json(&self.data.join("settings.json"), &self.settings)
+    }
+
+    fn prepare_output(
+        &mut self,
+        rendered: Option<RgbImage>,
+        events: &Sender<Event>,
+    ) -> Option<OutputJob> {
+        let options = &self.settings.current_output;
+        let enabled = options.directory.is_some();
+        let was_enabled = std::mem::replace(&mut self.output.enabled, enabled);
+        if !enabled && !was_enabled && !current_output::has_files(&self.data) {
+            return None;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Some(previous) = self.output.last_job.replace(Arc::clone(&cancelled)) {
+            previous.store(true, Ordering::Relaxed);
+        }
+        self.output.next_id += 1;
+        let id = self.output.next_id;
+        let _ = events.send(Event::OutputPending(id));
+        Some(OutputJob {
+            id,
+            options: options.clone(),
+            format: self.settings.format,
+            composition: self.composition.clone(),
+            rendered,
+            cancelled,
+        })
     }
 
     fn library(&mut self, browse: Option<&Browse>) -> Event {
@@ -515,7 +703,7 @@ impl Worker {
                     (count, portraits) = composition.counts();
                     image = Some(rendered);
                     tiles = composition.preview_tiles();
-                    self.composition = Some(composition);
+                    self.composition = Some(Arc::new(composition));
                     status = "预览已更新".into();
                     break;
                 }
@@ -568,18 +756,18 @@ impl Worker {
         }
     }
 
-    fn scheduled(&mut self, seed: u64) -> String {
+    fn scheduled(&mut self, seed: u64) -> (String, Option<RgbImage>) {
         let schedule = self.settings.schedule.clone();
         if !schedule.enabled {
-            return "定时生成未启用".into();
+            return ("定时生成未启用".into(), None);
         }
         if !schedule.ready() {
-            return "定时任务需要选择输出方式".into();
+            return ("定时任务需要选择输出方式".into(), None);
         }
         let mut error = "当前没有可用于定时拼贴的图片".to_owned();
         for _ in 0..=12 {
             if self.stopped() {
-                return READ_CANCELLED.into();
+                return (READ_CANCELLED.into(), None);
             }
             let assets: Vec<_> = self
                 .catalog
@@ -592,7 +780,7 @@ impl Worker {
                 break;
             };
             let full = match composition.render(None, Some(&self.stop)) {
-                _ if self.stopped() => return READ_CANCELLED.into(),
+                _ if self.stopped() => return (READ_CANCELLED.into(), None),
                 Ok(full) => full,
                 Err(failed) => {
                     self.unreadable.insert(failed.path);
@@ -600,7 +788,7 @@ impl Worker {
                     continue;
                 }
             };
-            self.composition = Some(composition);
+            self.composition = Some(Arc::new(composition));
             let mut outcomes = Vec::new();
             if schedule.apply {
                 let path = self.data.join("desktop.bmp");
@@ -630,9 +818,9 @@ impl Worker {
                     |_| "已自动保存".into(),
                 ));
             }
-            return outcomes.join(" · ");
+            return (outcomes.join(" · "), Some(full));
         }
-        format!("定时生成失败 · {error}")
+        (format!("定时生成失败 · {error}"), None)
     }
 
     fn export(&self, path: &Path, format: Option<Format>) -> Result<(), String> {
@@ -645,6 +833,12 @@ impl Worker {
                 .any(|asset| asset.path == existing)
         {
             return Err("请选择其他文件名，以保留源图片".into());
+        }
+        if path
+            .canonicalize()
+            .is_ok_and(|existing| current_output::paths(&self.data).contains(&existing))
+        {
+            return Err("请选择其他文件名，以保留当前壁纸输出".into());
         }
         let full = composition
             .render(None, None)
@@ -678,6 +872,92 @@ mod tests {
     use super::*;
     use image::{ImageEncoder, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn preview_and_library_remain_available_while_only_the_latest_output_is_written() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("wallpaper-output-{}-{unique}", std::process::id()));
+        let output = directory.join("output");
+        fs::create_dir_all(&output).unwrap();
+        let source = directory.join("original.png");
+        RgbImage::from_pixel(160, 240, Rgb([70, 140, 210]))
+            .save(&source)
+            .unwrap();
+        let mut settings = Settings {
+            sources: vec![source],
+            current_output: CurrentOutput {
+                directory: Some(output.clone()),
+                ..CurrentOutput::default()
+            },
+            options: Options {
+                width: 480,
+                height: 270,
+                ..Options::default()
+            },
+            ..Settings::default()
+        };
+        let (events, results) = channel();
+        let mut worker = Worker::new(
+            directory.join("data"),
+            settings.clone(),
+            Arc::new(AtomicBool::new(false)),
+            events.clone(),
+        );
+        let destination = Arc::clone(&worker.output.destination);
+        let pause_publication = destination.lock().unwrap();
+        let receive = || loop {
+            let event = results.recv_timeout(Duration::from_secs(10)).unwrap();
+            if !matches!(event, Event::Progress(_)) {
+                break event;
+            }
+        };
+
+        worker.run(
+            Task::Scan {
+                settings: settings.clone(),
+                seed: 1,
+                browse: None,
+            },
+            &events,
+        );
+        assert!(matches!(receive(), Event::OutputPending(1)));
+        assert!(matches!(receive(), Event::Library { total: 1, .. }));
+        assert!(matches!(receive(), Event::Preview { image: Some(_), .. }));
+        assert!(fs::read_dir(&output).unwrap().next().is_none());
+
+        worker.run(Task::Browse(Browse::default()), &events);
+        assert!(
+            matches!(receive(), Event::Library { photos, .. } if photos.len() == 1 && photos[0].pixels.is_some())
+        );
+        assert!(matches!(receive(), Event::Finished(_)));
+
+        settings.format = Format::Jpeg;
+        worker.run(
+            Task::Generate {
+                settings,
+                seed: 2,
+                browse: None,
+            },
+            &events,
+        );
+        assert!(matches!(receive(), Event::OutputPending(2)));
+        assert!(matches!(receive(), Event::Library { .. }));
+        assert!(matches!(receive(), Event::Preview { image: Some(_), .. }));
+        drop(pause_publication);
+
+        assert!(matches!(
+            receive(),
+            Event::OutputFinished { id: 2, error: None }
+        ));
+        assert!(output.join("wallpaper-collage-current.jpg").is_file());
+        assert_eq!(fs::read_dir(output).unwrap().count(), 1);
+        drop(worker);
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn worker_scans_refreshes_and_exports_full_resolution_in_each_format() {

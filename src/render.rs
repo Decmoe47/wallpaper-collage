@@ -185,6 +185,10 @@ impl Composition {
             .collect()
     }
 
+    pub fn source_paths(&self) -> impl Iterator<Item = &Path> {
+        self.tiles.iter().map(|tile| tile.asset.path.as_path())
+    }
+
     pub fn counts(&self) -> (usize, usize) {
         (
             self.tiles.len(),
@@ -316,7 +320,7 @@ fn resize(
     imageops::resize(&*area, width, height, filter)
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Format {
     #[default]
     Png,
@@ -343,18 +347,18 @@ impl Format {
 }
 
 pub fn save(canvas: &RgbImage, path: &Path, format: Format) -> Result<(), Box<dyn Error>> {
-    write_image(path, |writer| {
-        let (w, h) = canvas.dimensions();
-        let data = canvas.as_raw();
-        let color = ExtendedColorType::Rgb8;
-        match format {
-            Format::Png => PngEncoder::new(writer).write_image(data, w, h, color),
-            Format::Jpeg => {
-                JpegEncoder::new_with_quality(writer, 93).write_image(data, w, h, color)
-            }
-            Format::WebP => WebPEncoder::new_lossless(writer).write_image(data, w, h, color),
-        }
-    })
+    write_image(path, |writer| encode(canvas, writer, format))
+}
+
+pub fn encode(canvas: &RgbImage, writer: impl Write, format: Format) -> image::ImageResult<()> {
+    let (w, h) = canvas.dimensions();
+    let data = canvas.as_raw();
+    let color = ExtendedColorType::Rgb8;
+    match format {
+        Format::Png => PngEncoder::new(writer).write_image(data, w, h, color),
+        Format::Jpeg => JpegEncoder::new_with_quality(writer, 93).write_image(data, w, h, color),
+        Format::WebP => WebPEncoder::new_lossless(writer).write_image(data, w, h, color),
+    }
 }
 
 pub fn save_desktop_bitmap(canvas: &RgbImage, path: &Path) -> Result<(), Box<dyn Error>> {
