@@ -64,6 +64,7 @@ impl Catalog {
         &mut self,
         sources: &[PathBuf],
         recursive: bool,
+        is_generated: impl Fn(&Path) -> bool,
         stop: &AtomicBool,
         mut progress: impl FnMut(usize),
     ) -> io::Result<()> {
@@ -112,7 +113,11 @@ impl Catalog {
                 }
                 continue;
             }
-            if !info.is_file() || !supported(&path) || next_cache.contains_key(&path) {
+            if !info.is_file()
+                || !supported(&path)
+                || is_generated(&path)
+                || next_cache.contains_key(&path)
+            {
                 continue;
             }
 

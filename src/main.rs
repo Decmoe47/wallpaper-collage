@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod catalog;
+mod current_output;
 mod layout;
 mod platform;
 mod render;
@@ -8,6 +9,7 @@ mod update;
 mod version;
 mod worker;
 
+use current_output::OutputMode;
 use render::{Format, Options, PreviewTile};
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer,
@@ -179,6 +181,8 @@ fn main() -> Result<(), slint::PlatformError> {
         refresh_on_restore: Cell::new(false),
         browse_on_finish: Cell::new(false),
         scheduled_in_progress: Cell::new(false),
+        output_pending: Cell::new(None),
+        output_error: Cell::new(None),
         quit_pending: Cell::new(false),
         seed: Cell::new(
             SystemTime::now()
@@ -195,6 +199,7 @@ fn main() -> Result<(), slint::PlatformError> {
     controller.show_sources();
     controller.show_options();
     controller.show_schedule();
+    controller.show_current_output();
     ui.set_close_behavior(if controller.settings.borrow().close_to_tray {
         1
     } else {
@@ -302,6 +307,25 @@ fn main() -> Result<(), slint::PlatformError> {
         app.commit_schedule();
     });
     on!(on_run_schedule_now, |app| app.run_scheduled());
+    on!(on_pick_current_output_directory, |app| app
+        .pick_current_output_directory());
+    on!(on_clear_current_output_directory, |app| {
+        app.settings.borrow_mut().current_output.directory = None;
+        app.commit_current_output();
+    });
+    on!(on_include_source_output_changed, |app| {
+        app.settings.borrow_mut().current_output.include_sources =
+            app.ui().get_include_source_output();
+        app.commit_current_output();
+    });
+    on!(on_current_output_mode_changed, |app| {
+        app.settings.borrow_mut().current_output.mode =
+            match app.ui().get_current_output_mode_index() {
+                0 => OutputMode::Copy,
+                _ => OutputMode::HardLink,
+            };
+        app.commit_current_output();
+    });
     on!(on_startup_changed, |app| app.update_startup());
     on!(on_check_update, |app| app.start_update_check(true));
     on!(on_open_release_page, |app| app.open_release_page());
@@ -336,9 +360,14 @@ fn main() -> Result<(), slint::PlatformError> {
         controller.tray.show()?;
     } else {
         ui.show()?;
-        if !controller.settings.borrow().sources.is_empty() {
-            controller.scan();
-        }
+    }
+    let scan_on_startup = {
+        let settings = controller.settings.borrow();
+        settings.current_output.directory.is_some()
+            || (!starting_hidden && !settings.sources.is_empty())
+    };
+    if scan_on_startup {
+        controller.scan();
     }
     slint::run_event_loop_until_quit()
 }
@@ -365,6 +394,8 @@ struct Controller {
     refresh_on_restore: Cell<bool>,
     browse_on_finish: Cell<bool>,
     scheduled_in_progress: Cell<bool>,
+    output_pending: Cell<Option<u64>>,
+    output_error: Cell<Option<String>>,
     quit_pending: Cell<bool>,
     seed: Cell<u64>,
     timer: slint::Timer,
@@ -669,7 +700,7 @@ impl Controller {
                     portraits,
                     status,
                 }) => {
-                    if self.scheduled_in_progress.replace(false) {
+                    if self.scheduled_in_progress.replace(false) || self.hidden.get() {
                         self.show_schedule_result(&status);
                     }
                     if self.hidden.get() {
@@ -712,22 +743,44 @@ impl Controller {
                     ui.set_status(status.into());
                     ui.set_busy(false);
                 }
+                Ok(Event::OutputPending(id)) => {
+                    self.output_pending.set(Some(id));
+                    self.output_error.set(None);
+                }
+                Ok(Event::OutputFinished { id, error }) => {
+                    if self.output_pending.get() == Some(id) {
+                        self.output_pending.set(None);
+                        self.output_error.set(error);
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     ui.set_status("图片处理线程已经停止".into());
                     ui.set_busy(false);
+                    self.output_pending.set(None);
                     break;
                 }
             }
         }
         if !ui.get_busy() {
-            self.timer.stop();
+            let output_pending = self.output_pending.get().is_some();
+            if !output_pending {
+                self.timer.stop();
+            }
             ui.set_reading(false);
             ui.set_cancel_pending(false);
+            if let Some(error) = self.output_error.take() {
+                ui.set_status(format!("{} · {error}", ui.get_status()).into());
+                if self.hidden.get() {
+                    self.show_schedule_result(&error);
+                }
+            }
             let cancelled = self.stop_reading.load(Ordering::Relaxed);
             let browse = self.browse_on_finish.replace(false);
             if self.quit_pending.get() {
-                let _ = slint::quit_event_loop();
+                if !output_pending {
+                    let _ = slint::quit_event_loop();
+                }
             } else if !self.hidden.get() && !cancelled {
                 if self.refresh_on_restore.replace(false) {
                     self.restore_preview();
@@ -884,6 +937,29 @@ impl Controller {
 
     fn show_schedule_result(&self, status: &str) {
         self.tray.set_status(format!("壁纸拼贴 · {status}").into());
+    }
+
+    fn show_current_output(&self) {
+        let ui = self.ui();
+        let settings = self.settings.borrow();
+        let output = &settings.current_output;
+        ui.set_include_source_output(output.include_sources);
+        ui.set_current_output_mode_index(match output.mode {
+            OutputMode::Copy => 0,
+            OutputMode::HardLink => 1,
+        });
+        ui.set_current_output_directory(
+            output
+                .directory
+                .as_deref()
+                .map(|dir| dir.to_string_lossy().as_ref().into())
+                .unwrap_or_default(),
+        );
+    }
+
+    fn commit_current_output(self: &Rc<Self>) {
+        self.show_current_output();
+        self.store("正在更新当前壁纸输出…");
     }
 
     fn update_schedule_interval(self: &Rc<Self>) {
@@ -1148,7 +1224,7 @@ impl Controller {
         if ui.get_reading() {
             self.stop_reading.store(true, Ordering::Relaxed);
         }
-        if !ui.get_busy() || ui.get_reading() {
+        if self.output_pending.get().is_none() && (!ui.get_busy() || ui.get_reading()) {
             let _ = slint::quit_event_loop();
         }
     }
@@ -1285,6 +1361,25 @@ impl Controller {
 
     #[cfg(not(windows))]
     fn pick_schedule_directory(self: &Rc<Self>) {
+        self.ui()
+            .set_status("文件夹选择器仅在 Windows 上可用".into());
+    }
+
+    #[cfg(windows)]
+    fn pick_current_output_directory(self: &Rc<Self>) {
+        let ui = self.ui();
+        let directory = rfd::FileDialog::new()
+            .set_parent(&ui.window().window_handle())
+            .set_title("选择当前壁纸输出文件夹")
+            .pick_folder();
+        if let Some(directory) = directory {
+            self.settings.borrow_mut().current_output.directory = Some(directory);
+            self.commit_current_output();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn pick_current_output_directory(self: &Rc<Self>) {
         self.ui()
             .set_status("文件夹选择器仅在 Windows 上可用".into());
     }
