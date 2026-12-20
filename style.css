@@ -444,6 +444,9 @@ article > * {
   padding-block: 4px;
   align-items: center;
 }
+.settingChildren > .fui-Switch {
+  width: 100%;
+}
 .settingGroup .fui-Dropdown {
   width: 156px;
 }
