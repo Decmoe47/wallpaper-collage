@@ -1,0 +1,23 @@
+{
+  "name": "wallpaper-collage",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "dev": "vite"
+  },
+  "dependencies": {
+    "@fluentui/react-components": "^9",
+    "@fluentui/react-icons": "^2.0.348",
+    "@fluentui/react-motion": "^9.16.6",
+    "@tauri-apps/api": "^2",
+    "react": "^19",
+    "react-dom": "^19"
+  },
+  "devDependencies": {
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "typescript": "^5",
+    "vite": "^7"
+  }
+}

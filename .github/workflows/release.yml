@@ -61,6 +61,8 @@ jobs:
       - name: Test and build Windows x64
         shell: pwsh
         run: |
+          npm ci
+          npm run build
           cargo test --locked
           if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
           cargo build --release --locked

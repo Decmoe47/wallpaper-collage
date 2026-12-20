@@ -11,9 +11,6 @@ mod worker;
 
 use current_output::OutputMode;
 use render::{Format, Options, PreviewTile};
-use slint::{
-    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer,
-};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -25,10 +22,8 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use unicode_segmentation::UnicodeSegmentation;
-use worker::{Browse, Event, ExclusionFilter, Settings, Task};
 
-slint::include_modules!();
+use worker::{Browse, Event, ExclusionFilter, Settings, Task};
 
 type UpdateResult = Result<Option<update::Version>, String>;
 
@@ -131,11 +126,373 @@ fn imports_legacy_data_once_without_replacing_default_data() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn main() -> Result<(), slint::PlatformError> {
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .select()?;
+use serde_json::{Value, json};
+use std::time::Instant;
+use tauri::{Emitter, Manager};
+#[derive(serde::Serialize)]
+struct SourceInfo {
+    recursive: bool,
+    path: String,
+    folder: bool,
+    disabled: bool,
+}
+#[derive(serde::Serialize)]
+struct LibraryImage {
+    name: String,
+    thumbnail: String,
+    excluded: bool,
+    excluded_by_folder: bool,
+    row: i32,
+    column: i32,
+}
+#[derive(serde::Serialize)]
+struct PreviewImage {
+    name: String,
+    excluded: bool,
+    left: f32,
+    top: f32,
+    wide: f32,
+    tall: f32,
+}
+fn encode(image: impl Into<image::DynamicImage>) -> String {
+    use base64::Engine;
+    let mut bytes = Vec::new();
+    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92)
+        .encode_image(&image.into().to_rgb8())
+        .is_err()
+    {
+        return String::new();
+    }
+    format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+enum TimerMode {
+    SingleShot,
+    Repeated,
+}
+#[derive(Default)]
+struct Timer {
+    deadline: Cell<Option<Instant>>,
+    repeat: Cell<Option<Duration>>,
+    callback: RefCell<Option<Rc<dyn Fn()>>>,
+}
+impl Timer {
+    fn start(&self, mode: TimerMode, d: Duration, f: impl Fn() + 'static) {
+        self.deadline.set(Some(Instant::now() + d));
+        self.repeat
+            .set(matches!(mode, TimerMode::Repeated).then_some(d));
+        self.callback.replace(Some(Rc::new(f)));
+    }
+    fn stop(&self) {
+        self.deadline.set(None)
+    }
+    fn tick(&self) {
+        if self.deadline.get().is_some_and(|d| d <= Instant::now()) {
+            self.deadline
+                .set(self.repeat.get().map(|d| Instant::now() + d));
+            let f = self.callback.borrow().clone().unwrap();
+            f()
+        }
+    }
+}
+struct View {
+    app: tauri::AppHandle,
+    values: RefCell<Value>,
+    dirty: RefCell<std::collections::HashSet<String>>,
+}
+impl View {
+    fn put(&self, key: &str, v: Value) {
+        self.values.borrow_mut()[key] = v;
+        self.dirty.borrow_mut().insert(key.to_owned());
+    }
+    fn window(&self) -> tauri::WebviewWindow {
+        self.app.get_webview_window("main").unwrap()
+    }
+    fn show(&self) -> tauri::Result<()> {
+        if let Some(w) = self.app.get_webview_window("main") {
+            w.unminimize()?;
+            return w.set_focus();
+        }
+        tauri::WebviewWindowBuilder::new(&self.app, "main", tauri::WebviewUrl::default())
+            .title("壁纸拼贴")
+            .inner_size(1100., 740.)
+            .min_inner_size(850., 580.)
+            .build()?;
+        Ok(())
+    }
+    fn tray(&self, visible: bool) -> tauri::Result<()> {
+        self.app.tray_by_id("tray").unwrap().set_visible(visible)
+    }
+    fn set_status(&self, v: String) {
+        self.put("status", json!(v))
+    }
+    fn get_status(&self) -> String {
+        serde_json::from_value(self.values.borrow()["status"].clone()).unwrap_or_default()
+    }
+    fn set_preview(&self, v: String) {
+        self.put("preview", json!(v))
+    }
+    fn set_has_preview(&self, v: bool) {
+        self.put("has_preview", json!(v))
+    }
+    fn set_busy(&self, v: bool) {
+        self.put("busy", json!(v))
+    }
+    fn get_busy(&self) -> bool {
+        serde_json::from_value(self.values.borrow()["busy"].clone()).unwrap_or_default()
+    }
+    fn set_reading(&self, v: bool) {
+        self.put("reading", json!(v))
+    }
+    fn get_reading(&self) -> bool {
+        serde_json::from_value(self.values.borrow()["reading"].clone()).unwrap_or_default()
+    }
+    fn set_cancel_pending(&self, v: bool) {
+        self.put("cancel_pending", json!(v))
+    }
+    fn get_cancel_pending(&self) -> bool {
+        serde_json::from_value(self.values.borrow()["cancel_pending"].clone()).unwrap_or_default()
+    }
+    fn set_has_assets(&self, v: bool) {
+        self.put("has_assets", json!(v))
+    }
+    fn set_library_summary(&self, v: String) {
+        self.put("library_summary", json!(v))
+    }
+    fn set_library_range(&self, v: String) {
+        self.put("library_range", json!(v))
+    }
+    fn set_photos(&self, v: Vec<LibraryImage>) {
+        self.put("photos", json!(v))
+    }
+    fn set_preview_images(&self, v: Vec<PreviewImage>) {
+        self.put("preview_images", json!(v))
+    }
+    fn set_preview_aspect(&self, v: f32) {
+        self.put("preview_aspect", json!(v))
+    }
+    fn set_screen_page(&self, v: i32) {
+        self.put("screen_page", json!(v))
+    }
+    fn get_screen_page(&self) -> i32 {
+        serde_json::from_value(self.values.borrow()["screen_page"].clone()).unwrap_or_default()
+    }
+    fn get_library_query(&self) -> String {
+        serde_json::from_value(self.values.borrow()["library_query"].clone()).unwrap_or_default()
+    }
+    fn get_library_exclusion_filter(&self) -> i32 {
+        serde_json::from_value(self.values.borrow()["library_exclusion_filter"].clone())
+            .unwrap_or_default()
+    }
+    fn set_library_rows(&self, v: i32) {
+        self.put("library_rows", json!(v))
+    }
+    fn set_preview_summary(&self, v: String) {
+        self.put("preview_summary", json!(v))
+    }
+    fn set_source_details(&self, v: Vec<SourceInfo>) {
+        self.put("source_details", json!(v))
+    }
+    fn set_page(&self, v: i32) {
+        self.put("page", json!(v))
+    }
+    fn get_page(&self) -> i32 {
+        serde_json::from_value(self.values.borrow()["page"].clone()).unwrap_or_default()
+    }
+    fn set_pages(&self, v: i32) {
+        self.put("pages", json!(v))
+    }
+    fn set_minimum_count(&self, v: i32) {
+        self.put("minimum_count", json!(v))
+    }
+    fn set_maximum_count(&self, v: i32) {
+        self.put("maximum_count", json!(v))
+    }
+    fn set_close_behavior(&self, v: i32) {
+        self.put("close_behavior", json!(v))
+    }
+    fn get_close_behavior(&self) -> i32 {
+        serde_json::from_value(self.values.borrow()["close_behavior"].clone()).unwrap_or_default()
+    }
+    fn set_schedule_enabled(&self, v: bool) {
+        self.put("schedule_enabled", json!(v))
+    }
+    fn get_schedule_enabled(&self) -> bool {
+        serde_json::from_value(self.values.borrow()["schedule_enabled"].clone()).unwrap_or_default()
+    }
+    fn set_schedule_apply(&self, v: bool) {
+        self.put("schedule_apply", json!(v))
+    }
+    fn get_schedule_apply(&self) -> bool {
+        serde_json::from_value(self.values.borrow()["schedule_apply"].clone()).unwrap_or_default()
+    }
+    fn set_schedule_minutes(&self, v: String) {
+        self.put("schedule_minutes", json!(v))
+    }
+    fn get_schedule_minutes(&self) -> String {
+        serde_json::from_value(self.values.borrow()["schedule_minutes"].clone()).unwrap_or_default()
+    }
+    fn set_schedule_directory(&self, v: String) {
+        self.put("schedule_directory", json!(v))
+    }
+    fn set_current_output_directory(&self, v: String) {
+        self.put("current_output_directory", json!(v))
+    }
+    fn set_include_source_output(&self, v: bool) {
+        self.put("include_source_output", json!(v))
+    }
+    fn get_include_source_output(&self) -> bool {
+        serde_json::from_value(self.values.borrow()["include_source_output"].clone())
+            .unwrap_or_default()
+    }
+    fn set_current_output_mode_index(&self, v: i32) {
+        self.put("current_output_mode_index", json!(v))
+    }
+    fn get_current_output_mode_index(&self) -> i32 {
+        serde_json::from_value(self.values.borrow()["current_output_mode_index"].clone())
+            .unwrap_or_default()
+    }
+    fn set_startup_enabled(&self, v: bool) {
+        self.put("startup_enabled", json!(v))
+    }
+    fn get_startup_enabled(&self) -> bool {
+        serde_json::from_value(self.values.borrow()["startup_enabled"].clone()).unwrap_or_default()
+    }
+    fn set_gap(&self, v: i32) {
+        self.put("gap", json!(v))
+    }
+    fn set_emphasis(&self, v: i32) {
+        self.put("emphasis", json!(v))
+    }
+    fn set_background_index(&self, v: i32) {
+        self.put("background_index", json!(v))
+    }
+    fn set_crop(&self, v: bool) {
+        self.put("crop", json!(v))
+    }
+    fn set_format_index(&self, v: i32) {
+        self.put("format_index", json!(v))
+    }
+    fn get_format_index(&self) -> i32 {
+        serde_json::from_value(self.values.borrow()["format_index"].clone()).unwrap_or_default()
+    }
+    fn set_output_width(&self, v: String) {
+        self.put("output_width", json!(v))
+    }
+    fn get_output_width(&self) -> String {
+        serde_json::from_value(self.values.borrow()["output_width"].clone()).unwrap_or_default()
+    }
+    fn set_output_height(&self, v: String) {
+        self.put("output_height", json!(v))
+    }
+    fn get_output_height(&self) -> String {
+        serde_json::from_value(self.values.borrow()["output_height"].clone()).unwrap_or_default()
+    }
+    fn set_resolution(&self, v: String) {
+        self.put("resolution", json!(v))
+    }
+    fn set_app_version(&self, v: String) {
+        self.put("app_version", json!(v))
+    }
+    fn set_update_checking(&self, v: bool) {
+        self.put("update_checking", json!(v))
+    }
+    fn set_update_available(&self, v: bool) {
+        self.put("update_available", json!(v))
+    }
+    fn set_update_version(&self, v: String) {
+        self.put("update_version", json!(v))
+    }
+    fn set_update_status(&self, v: String) {
+        self.put("update_status", json!(v))
+    }
+}
+enum Message {
+    Action(String, Value, Value),
+}
+#[tauri::command]
+fn action(
+    sender: tauri::State<Sender<Message>>,
+    name: String,
+    value: Value,
+    patch: Value,
+) -> Result<(), String> {
+    sender
+        .send(Message::Action(name, value, patch))
+        .map_err(|e| e.to_string())
+}
+fn send(app: &tauri::AppHandle, name: &str) {
+    let _ =
+        app.state::<Sender<Message>>()
+            .send(Message::Action(name.into(), Value::Null, Value::Null));
+}
+fn main() {
+    let (tx, rx) = channel::<Message>();
+    tauri::Builder::default()
+        .manage(tx)
+        .invoke_handler(tauri::generate_handler![action])
+        .setup(move |app| {
+            use tauri::{
+                menu::MenuBuilder,
+                tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+            };
+            let menu = MenuBuilder::new(app)
+                .text("restore", "打开壁纸拼贴")
+                .text("quit", "退出")
+                .build()?;
+            let tray = TrayIconBuilder::with_id("tray")
+                .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("壁纸拼贴")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|a, e| send(a, e.id().as_ref()))
+                .on_tray_icon_event(|t, e| {
+                    if matches!(
+                        e,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                    ) {
+                        send(t.app_handle(), "restore")
+                    }
+                })
+                .build(app)?;
+            tray.set_visible(std::env::args_os().any(|a| a == "--tray"))?;
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let result = run(handle.clone(), rx);
+                if let Err(e) = result {
+                    eprintln!("{e}");
+                    handle.exit(1)
+                } else {
+                    handle.exit(0)
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|w, e| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                api.prevent_close();
+                send(w.app_handle(), "close")
+            }
+        })
+        .build(tauri::generate_context!())
+        .unwrap()
+        .run(|_, e| {
+            if let tauri::RunEvent::ExitRequested {
+                api, code: None, ..
+            } = e
+            {
+                api.prevent_exit()
+            }
+        });
+}
+
+fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri::Error> {
     let data = std::env::var_os("LOCALAPPDATA")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join(DATA_SUBDIRECTORY);
@@ -155,7 +512,11 @@ fn main() -> Result<(), slint::PlatformError> {
     settings.options = settings.options.sanitize();
     settings.schedule.minutes = settings.schedule.minutes.clamp(1, 1440);
 
-    let ui = MainWindow::new()?;
+    let ui = Rc::new(View {
+        app: app_handle.clone(),
+        values: RefCell::new(json!({"status":"就绪"})),
+        dirty: Default::default(),
+    });
     ui.set_app_version(version::DISPLAY.into());
     #[cfg(windows)]
     if let Some(warning) = storage_warning {
@@ -165,8 +526,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let (tasks, events, stop_reading) = worker::start(data, settings.clone());
     let (update_tasks, update_results) = channel();
     let controller = Rc::new(Controller {
-        ui: ui.as_weak(),
-        tray: WallpaperTray::new()?,
+        ui: ui.clone(),
         tasks,
         events,
         stop_reading,
@@ -179,9 +539,11 @@ fn main() -> Result<(), slint::PlatformError> {
         hidden: Cell::new(starting_hidden),
         loaded: Cell::new(false),
         refresh_on_restore: Cell::new(false),
-        browse_on_finish: Cell::new(false),
+        browse_on_finish: Cell::new(None),
+        library_page_size: Cell::new(catalog::PAGE_SIZE),
         scheduled_in_progress: Cell::new(false),
         output_pending: Cell::new(None),
+        pending_saves: Cell::new(0),
         output_error: Cell::new(None),
         quit_pending: Cell::new(false),
         seed: Cell::new(
@@ -190,11 +552,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 .unwrap_or_default()
                 .as_nanos() as u64,
         ),
-        timer: slint::Timer::default(),
-        schedule_timer: slint::Timer::default(),
-        release_timer: slint::Timer::default(),
-        update_timer: slint::Timer::default(),
-        update_poll: slint::Timer::default(),
+        timer: Timer::default(),
+        schedule_timer: Timer::default(),
+        release_timer: Timer::default(),
+        update_timer: Timer::default(),
+        update_poll: Timer::default(),
     });
     controller.show_sources();
     controller.show_options();
@@ -206,159 +568,16 @@ fn main() -> Result<(), slint::PlatformError> {
         0
     });
     ui.set_startup_enabled(platform::startup_enabled());
-    ui.set_recursive(controller.settings.borrow().recursive);
+
     ui.set_format_index(match controller.settings.borrow().format {
         Format::Png => 0,
         Format::Jpeg => 1,
         Format::WebP => 2,
     });
 
-    macro_rules! on {
-        ($callback:ident, |$control:ident $(, $arg:ident)*| $action:expr) => {{
-            let $control = Rc::clone(&controller);
-            ui.$callback(move |$($arg),*| $action);
-        }};
-    }
-    on!(on_add_folder, |app| app.choose_sources(true));
-    on!(on_add_files, |app| app.choose_sources(false));
-    on!(on_remove_source, |app, index| app.remove_source(index));
-    on!(on_toggle_source, |app, index| app.toggle_source(index));
-    on!(on_open_source, |app, index| {
-        if let Some(path) = app.settings.borrow().sources.get(index as usize) {
-            app.reveal_path(path);
-        }
-    });
-    on!(on_copy_source_path, |app, path| {
-        match platform::copy_path(path.as_str()) {
-            Ok(()) => true,
-            Err(error) => {
-                app.ui().set_status(error.to_string().into());
-                false
-            }
-        }
-    });
-    on!(on_fit_source_path, |app, path, width| {
-        let ui = app.ui();
-        fit_source_path(path.as_str(), width, |text| {
-            ui.invoke_measure_source_path(text.into())
-        })
-        .into()
-    });
-    on!(on_refresh, |app| app.scan());
-    on!(on_cancel_read, |app| app.cancel_read());
-    on!(on_recursion_changed, |app| {
-        app.settings.borrow_mut().recursive = app.ui().get_recursive();
-        app.scan();
-    });
-    on!(on_change_page, |app, page| {
-        app.browse(page);
-    });
-    on!(on_open_page, |app, page| app.open_page(page));
-    on!(on_toggle_photo, |app, index| app.toggle_photo(index));
-    on!(on_reveal_library_photo, |app, index| {
-        if let Some(photo) = app.photos.borrow().get(index as usize) {
-            app.reveal_path(&photo.path);
-        }
-    });
-    on!(on_regenerate, |app| {
-        app.next_seed();
-        app.generate();
-    });
-    on!(on_change_minimum_count, |app, count| app
-        .change_options(|opts| opts.minimum_count = count as usize));
-    on!(on_change_maximum_count, |app, count| app
-        .change_options(|opts| opts.maximum_count = count as usize));
-    on!(on_change_gap, |app, gap| app
-        .change_options(|opts| opts.gap = gap as u32));
-    on!(on_change_emphasis, |app, emphasis| app
-        .change_options(|opts| opts.emphasis = emphasis as u32));
-    on!(on_change_background, |app, color| app
-        .change_options(|opts| opts.background = color as usize));
-    on!(on_change_crop, |app, crop| app
-        .change_options(|opts| opts.crop = crop));
-    on!(on_change_size, |app| app.change_size());
-    on!(on_use_monitor_size, |app| app.use_monitor());
-    on!(on_format_changed, |app| app.change_format());
-    on!(on_save_wallpaper, |app| app.save());
-    on!(on_set_wallpaper, |app| app
-        .dispatch(Task::Apply, "正在设置桌面壁纸…"));
-    on!(on_reveal_preview_photo, |app, index| app
-        .reveal_photo(index));
-    on!(on_toggle_preview_photo, |app, index| app
-        .toggle_preview(index));
-    on!(on_close_behavior_changed, |app| {
-        app.settings.borrow_mut().close_to_tray = app.ui().get_close_behavior() == 1;
-        app.store("正在保存关闭行为…");
-    });
-    on!(on_schedule_enabled_changed, |app| {
-        app.settings.borrow_mut().schedule.enabled = app.ui().get_schedule_enabled();
-        app.commit_schedule();
-    });
-    on!(on_schedule_apply_changed, |app| {
-        app.settings.borrow_mut().schedule.apply = app.ui().get_schedule_apply();
-        app.commit_schedule();
-    });
-    on!(on_schedule_interval_changed, |app| app
-        .update_schedule_interval());
-    on!(on_pick_schedule_directory, |app| app
-        .pick_schedule_directory());
-    on!(on_clear_schedule_directory, |app| {
-        app.settings.borrow_mut().schedule.directory = None;
-        app.commit_schedule();
-    });
-    on!(on_run_schedule_now, |app| app.run_scheduled());
-    on!(on_pick_current_output_directory, |app| app
-        .pick_current_output_directory());
-    on!(on_clear_current_output_directory, |app| {
-        app.settings.borrow_mut().current_output.directory = None;
-        app.commit_current_output();
-    });
-    on!(on_include_source_output_changed, |app| {
-        app.settings.borrow_mut().current_output.include_sources =
-            app.ui().get_include_source_output();
-        app.commit_current_output();
-    });
-    on!(on_current_output_mode_changed, |app| {
-        app.settings.borrow_mut().current_output.mode =
-            match app.ui().get_current_output_mode_index() {
-                0 => OutputMode::Copy,
-                _ => OutputMode::HardLink,
-            };
-        app.commit_current_output();
-    });
-    on!(on_startup_changed, |app| app.update_startup());
-    on!(on_check_update, |app| app.start_update_check(true));
-    on!(on_open_release_page, |app| app.open_release_page());
-    on!(on_open_repository, |app| app.open_repository());
-
-    let weak = Rc::downgrade(&controller);
-    controller.tray.on_open_window(move || {
-        if let Some(controller) = weak.upgrade() {
-            controller.restore_window();
-        }
-    });
-    let weak = Rc::downgrade(&controller);
-    controller.tray.on_quit_app(move || {
-        if let Some(controller) = weak.upgrade() {
-            controller.request_quit();
-        }
-    });
-    let weak = Rc::downgrade(&controller);
-    ui.window().on_close_requested(move || {
-        if let Some(controller) = weak.upgrade() {
-            if controller.settings.borrow().close_to_tray {
-                controller.hide_window();
-            } else {
-                controller.request_quit();
-            }
-        }
-        CloseRequestResponse::KeepWindowShown
-    });
     controller.arm_schedule();
     controller.arm_updates();
-    if starting_hidden {
-        controller.tray.show()?;
-    } else {
+    if !starting_hidden {
         ui.show()?;
     }
     let scan_on_startup = {
@@ -369,17 +588,263 @@ fn main() -> Result<(), slint::PlatformError> {
     if scan_on_startup {
         controller.scan();
     }
-    slint::run_event_loop_until_quit()
-}
 
+    loop {
+        let app = &controller;
+        let timers = [
+            &app.timer,
+            &app.schedule_timer,
+            &app.release_timer,
+            &app.update_timer,
+            &app.update_poll,
+        ];
+        let wait = timers
+            .iter()
+            .filter_map(|t| t.deadline.get())
+            .min()
+            .map(|d| d.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_secs(3600));
+        match rx.recv_timeout(wait) {
+            Ok(Message::Action(action, value, patch)) => {
+                if let Some(fields) = patch.as_object() {
+                    for (key, v) in fields {
+                        if matches!(
+                            key.as_str(),
+                            "library_query"
+                                | "library_exclusion_filter"
+                                | "schedule_minutes"
+                                | "schedule_enabled"
+                                | "schedule_apply"
+                                | "include_source_output"
+                                | "current_output_mode_index"
+                                | "startup_enabled"
+                                | "close_behavior"
+                                | "output_width"
+                                | "output_height"
+                                | "format_index"
+                                | "panel"
+                        ) {
+                            ui.put(key, v.clone())
+                        }
+                    }
+                }
+                let n = value.as_i64().unwrap_or_default() as i32;
+                match action.as_str() {
+                    "init" => {
+                        let _ = app_handle.emit("state", &*ui.values.borrow());
+                    }
+                    "close" => {
+                        if app.settings.borrow().close_to_tray {
+                            app.hide_window()
+                        } else {
+                            app.request_quit()
+                        }
+                    }
+                    "restore" => app.restore_window(),
+                    "quit" => app.request_quit(),
+                    "copy_library_photo" | "copy_preview_photo" => {
+                        let path = if action == "copy_library_photo" {
+                            app.photos.borrow().get(n as usize).map(|p| p.path.clone())
+                        } else {
+                            app.preview_tiles
+                                .borrow()
+                                .get(n as usize)
+                                .map(|p| p.path.clone())
+                        };
+                        if let Some(path) = path {
+                            let handle = ui.app.clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                let status = match platform::copy_image(&path) {
+                                    Ok(()) => "已复制图片".to_string(),
+                                    Err(error) => format!("复制图片失败：{error}"),
+                                };
+                                let _ = handle.emit("state", json!({"status":status}));
+                            });
+                        }
+                    }
+                    "add_folder" => app.choose_sources(true),
+                    "add_files" => app.choose_sources(false),
+                    "remove_source" => {
+                        let index = n;
+                        app.remove_source(index)
+                    }
+                    "toggle_source" => {
+                        let index = n;
+                        app.toggle_source(index)
+                    }
+                    "open_source" => {
+                        let index = n;
+                        {
+                            if let Some(path) = app.settings.borrow().sources.get(index as usize) {
+                                app.reveal_path(path);
+                            }
+                        }
+                    }
+                    "refresh" => app.scan(),
+                    "cancel_read" => app.cancel_read(),
+                    "toggle_recursion" if !ui.get_busy() => {
+                        let mut settings = app.settings.borrow_mut();
+                        if let Some(path) = settings.sources.get(n as usize).cloned() {
+                            if !settings.recursion_exceptions.remove(&path) {
+                                settings.recursion_exceptions.insert(path);
+                            }
+                            drop(settings);
+                            app.show_sources();
+                            app.scan();
+                        }
+                    }
+                    "change_page" => {
+                        if ui.get_busy() {
+                            app.browse_on_finish.set(Some(n));
+                        } else {
+                            app.browse(n);
+                        }
+                    }
+                    "resize_library" if ui.get_screen_page() == 1 => {
+                        let size = n.clamp(1, 256) as usize;
+                        if app.library_page_size.replace(size) != size {
+                            let values = ui.values.borrow();
+                            let displayed_size = values["library_page_size"]
+                                .as_u64()
+                                .unwrap_or(catalog::PAGE_SIZE as u64) as usize;
+                            drop(values);
+                            let page = (ui.get_page().max(0) as usize * displayed_size / size) as i32;
+                            if ui.get_busy() {
+                                app.browse_on_finish.set(Some(page));
+                            } else {
+                                app.browse(page);
+                            }
+                        }
+                    }
+                    "open_page" => {
+                        let page = n;
+                        app.open_page(page)
+                    }
+                    "toggle_photo" => {
+                        let index = n;
+                        app.toggle_photo(index)
+                    }
+                    "reveal_library_photo" => {
+                        let index = n;
+                        {
+                            if let Some(photo) = app.photos.borrow().get(index as usize) {
+                                app.reveal_path(&photo.path);
+                            }
+                        }
+                    }
+                    "regenerate" => {
+                        app.next_seed();
+                        app.generate();
+                    }
+                    "change_minimum_count" => {
+                        let count = n;
+                        app.change_options(|opts| opts.minimum_count = count as usize)
+                    }
+                    "change_maximum_count" => {
+                        let count = n;
+                        app.change_options(|opts| opts.maximum_count = count as usize)
+                    }
+                    "change_gap" => {
+                        let gap = n;
+                        app.change_options(|opts| opts.gap = gap as u32)
+                    }
+                    "change_emphasis" => {
+                        let emphasis = n;
+                        app.change_options(|opts| opts.emphasis = emphasis as u32)
+                    }
+                    "change_background" => {
+                        let color = n;
+                        app.change_options(|opts| opts.background = color as usize)
+                    }
+                    "change_crop" => {
+                        let crop = value.as_bool().unwrap_or_default();
+                        app.change_options(|opts| opts.crop = crop)
+                    }
+                    "change_size" => app.change_size(),
+                    "use_monitor_size" => app.use_monitor(),
+                    "format_changed" => app.change_format(),
+                    "save_wallpaper" => app.save(),
+                    "set_wallpaper" => app.dispatch(Task::Apply, "正在设置桌面壁纸…"),
+                    "reveal_preview_photo" => {
+                        let index = n;
+                        app.reveal_photo(index)
+                    }
+                    "toggle_preview_photo" => {
+                        let index = n;
+                        app.toggle_preview(index)
+                    }
+                    "close_behavior_changed" => {
+                        app.settings.borrow_mut().close_to_tray =
+                            app.ui().get_close_behavior() == 1;
+                        app.save_preferences();
+                    }
+                    "schedule_enabled_changed" => {
+                        app.settings.borrow_mut().schedule.enabled =
+                            app.ui().get_schedule_enabled();
+                        app.commit_schedule();
+                    }
+                    "schedule_apply_changed" => {
+                        app.settings.borrow_mut().schedule.apply = app.ui().get_schedule_apply();
+                        app.commit_schedule();
+                    }
+                    "schedule_interval_changed" => app.update_schedule_interval(),
+                    "pick_schedule_directory" => app.pick_schedule_directory(),
+                    "clear_schedule_directory" => {
+                        app.settings.borrow_mut().schedule.directory = None;
+                        app.commit_schedule();
+                    }
+                    "run_schedule_now" => app.run_scheduled(),
+                    "pick_current_output_directory" => app.pick_current_output_directory(),
+                    "clear_current_output_directory" => {
+                        app.settings.borrow_mut().current_output.directory = None;
+                        app.commit_current_output();
+                    }
+                    "include_source_output_changed" => {
+                        app.settings.borrow_mut().current_output.include_sources =
+                            app.ui().get_include_source_output();
+                        app.commit_current_output();
+                    }
+                    "current_output_mode_changed" => {
+                        app.settings.borrow_mut().current_output.mode =
+                            match app.ui().get_current_output_mode_index() {
+                                0 => OutputMode::Copy,
+                                _ => OutputMode::HardLink,
+                            };
+                        app.commit_current_output();
+                    }
+                    "startup_changed" => app.update_startup(),
+                    "check_update" => app.start_update_check(true),
+                    "open_repository" => app.open_repository(),
+                    "open_release_page" => app.open_release_page(),
+
+                    _ => {}
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            _ => {}
+        }
+        for timer in timers {
+            timer.tick()
+        }
+        let dirty = ui.dirty.take();
+        if !dirty.is_empty() && !app.hidden.get() {
+            let values = ui.values.borrow();
+            let delta: serde_json::Map<_, _> = dirty
+                .into_iter()
+                .map(|k| (k.to_owned(), values[k].clone()))
+                .collect();
+            let _ = app_handle.emit("state", delta);
+        }
+    }
+    Ok(())
+}
 struct LibraryPhoto {
     path: PathBuf,
     excluded_by_folder: bool,
 }
 
 struct Controller {
-    ui: slint::Weak<MainWindow>,
-    tray: WallpaperTray,
+    ui: Rc<View>,
     tasks: Sender<Task>,
     events: Receiver<Event>,
     stop_reading: Arc<AtomicBool>,
@@ -392,142 +857,31 @@ struct Controller {
     hidden: Cell<bool>,
     loaded: Cell<bool>,
     refresh_on_restore: Cell<bool>,
-    browse_on_finish: Cell<bool>,
+    browse_on_finish: Cell<Option<i32>>,
+    library_page_size: Cell<usize>,
     scheduled_in_progress: Cell<bool>,
     output_pending: Cell<Option<u64>>,
+    pending_saves: Cell<usize>,
     output_error: Cell<Option<String>>,
     quit_pending: Cell<bool>,
     seed: Cell<u64>,
-    timer: slint::Timer,
-    schedule_timer: slint::Timer,
-    release_timer: slint::Timer,
-    update_timer: slint::Timer,
-    update_poll: slint::Timer,
-}
-
-fn fit_source_path(path: &str, available: f32, measure: impl Fn(&str) -> f32) -> String {
-    if measure(path) <= available {
-        return path.to_string();
-    }
-
-    let boundaries: Vec<_> = path
-        .grapheme_indices(true)
-        .map(|(index, _)| index)
-        .chain([path.len()])
-        .collect();
-    let separators: Vec<_> = path
-        .match_indices(['\\', '/'])
-        .map(|(index, _)| index)
-        .collect();
-    let render = |head: usize, tail: usize| format!("{}…{}", &path[..head], &path[tail..]);
-
-    // Keep whole leading and trailing components, trying every pairing instead
-    // of returning the first one that happens to fit.
-    let mut best: Option<(usize, usize)> = None;
-    for &separator in &separators {
-        let mut head = separator + 1;
-        let start = separators.partition_point(|&tail| tail <= head);
-        let tails = &separators[start..];
-        let Some((&last, rest)) = tails.split_last() else {
-            break;
-        };
-        if measure(&render(head, last)) > available {
-            continue;
-        }
-        let (mut low, mut high) = (0, rest.len());
-        while low < high {
-            let middle = (low + high) / 2;
-            if measure(&render(head, rest[middle])) <= available {
-                high = middle;
-            } else {
-                low = middle + 1;
-            }
-        }
-        let mut tail = rest.get(low).copied().unwrap_or(last);
-
-        let first = boundaries.partition_point(|&boundary| boundary <= head);
-        let last = boundaries.partition_point(|&boundary| boundary < tail);
-        let (mut low, mut high) = (first, last);
-        while low < high {
-            let middle = (low + high) / 2;
-            if measure(&render(boundaries[middle], tail)) <= available {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        if low > first {
-            head = boundaries[low - 1];
-        }
-
-        let first = boundaries.partition_point(|&boundary| boundary <= head);
-        let (mut low, mut high) = (first, last);
-        while low < high {
-            let middle = (low + high) / 2;
-            if measure(&render(head, boundaries[middle])) <= available {
-                high = middle;
-            } else {
-                low = middle + 1;
-            }
-        }
-        tail = boundaries[low.min(last)];
-
-        if best.is_none_or(|(kept_head, kept_tail)| {
-            path[..kept_head].chars().count() + path[kept_tail..].chars().count()
-                < path[..head].chars().count() + path[tail..].chars().count()
-        }) {
-            best = Some((head, tail));
-        }
-    }
-
-    let Some((head, tail)) = best else {
-        // A single component is wider than the row. Keep more of the
-        // destination than the prefix, cutting only between graphemes.
-        let count = boundaries.len() - 1;
-        let mut best = String::from("…");
-        let mut low = 1;
-        let mut high = count.saturating_sub(1);
-        while low <= high {
-            let kept = (low + high) / 2;
-            let head = kept.div_ceil(3);
-            let tail = kept - head;
-            let shortened = render(boundaries[head], boundaries[count - tail]);
-            if measure(&shortened) <= available {
-                best = shortened;
-                low = kept + 1;
-            } else {
-                high = kept - 1;
-            }
-        }
-        return best;
-    };
-
-    render(head, tail)
+    timer: Timer,
+    schedule_timer: Timer,
+    release_timer: Timer,
+    update_timer: Timer,
+    update_poll: Timer,
 }
 
 impl Controller {
-    fn ui(&self) -> MainWindow {
-        self.ui
-            .upgrade()
-            .expect("window is active while handling its callbacks")
+    fn ui(&self) -> Rc<View> {
+        self.ui.clone()
     }
-
     fn show_sources(&self) {
         let ui = self.ui();
         let settings = self.settings.borrow();
-        let mut names = Vec::with_capacity(settings.sources.len());
         let mut details = Vec::with_capacity(settings.sources.len());
         for source in &settings.sources {
             let disabled = settings.disabled_folders.contains(source);
-            let name = source
-                .file_name()
-                .unwrap_or(source.as_os_str())
-                .to_string_lossy();
-            names.push(if disabled {
-                format!("{name}（已禁用）").into()
-            } else {
-                name.as_ref().into()
-            });
             let absolute = std::path::absolute(source).ok();
             details.push(SourceInfo {
                 path: absolute
@@ -536,16 +890,12 @@ impl Controller {
                     .to_string_lossy()
                     .as_ref()
                     .into(),
-                folder: disabled || source.is_dir(),
+                folder: source.is_dir(),
+                recursive: settings.recursive ^ settings.recursion_exceptions.contains(source),
                 disabled,
             });
         }
-        let index = ui
-            .get_source_index()
-            .clamp(0, names.len().saturating_sub(1) as i32);
-        ui.set_sources(ModelRc::from(names.as_slice()));
-        ui.set_source_details(ModelRc::from(details.as_slice()));
-        ui.set_source_index(index);
+        ui.set_source_details(details);
     }
 
     fn show_options(&self) {
@@ -576,16 +926,17 @@ impl Controller {
         ui.set_busy(true);
         ui.set_reading(reading);
         ui.set_status(status.into());
+        self.poll_worker();
+    }
+
+    fn poll_worker(self: &Rc<Self>) {
         let controller = Rc::downgrade(self);
-        self.timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(30),
-            move || {
+        self.timer
+            .start(TimerMode::Repeated, Duration::from_millis(30), move || {
                 if let Some(controller) = controller.upgrade() {
                     controller.receive();
                 }
-            },
-        );
+            });
     }
 
     fn cancel_read(&self) {
@@ -608,15 +959,16 @@ impl Controller {
                 Ok(Event::ScanCancelled {
                     sources,
                     disabled_folders,
+                    recursion_exceptions,
                     recursive,
                 }) => {
                     {
                         let mut settings = self.settings.borrow_mut();
                         settings.sources = sources;
                         settings.disabled_folders = disabled_folders;
+                        settings.recursion_exceptions = recursion_exceptions;
                         settings.recursive = recursive;
                     }
-                    ui.set_recursive(recursive);
                     self.show_sources();
                     if self.scheduled_in_progress.replace(false) {
                         self.show_schedule_result(worker::READ_CANCELLED);
@@ -627,6 +979,7 @@ impl Controller {
                 Ok(Event::Library {
                     photos,
                     page,
+                    page_size,
                     pages,
                     total,
                     matched,
@@ -648,19 +1001,7 @@ impl Controller {
                         if self.hidden.get() || ui.get_screen_page() != 1 {
                             break;
                         }
-                        let thumbnail = photo
-                            .pixels
-                            .map(|pixels| {
-                                let (width, height) = pixels.dimensions();
-                                Image::from_rgba8(
-                                    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                                        pixels.as_raw(),
-                                        width,
-                                        height,
-                                    ),
-                                )
-                            })
-                            .unwrap_or_default();
+                        let thumbnail = photo.pixels.map(encode).unwrap_or_default();
                         entries.push(LibraryImage {
                             name: photo.name.into(),
                             thumbnail,
@@ -670,12 +1011,14 @@ impl Controller {
                             column: (index % 6) as i32,
                         });
                     }
-                    ui.set_photos(ModelRc::from(entries.as_slice()));
+
                     ui.set_library_rows(entries.len().div_ceil(6) as i32);
+                    ui.set_photos(entries);
                     ui.set_page(page as i32);
+                    ui.put("library_page_size", json!(page_size));
                     ui.set_pages(pages as i32);
                     ui.set_library_range(if matched > 0 {
-                        let start = page * catalog::PAGE_SIZE;
+                        let start = page * page_size;
                         format!(
                             "显示第 {}–{} 张 · 匹配 {matched} 张",
                             start + 1,
@@ -709,16 +1052,7 @@ impl Controller {
                         ui.set_has_preview(image.is_some());
                         let options = self.settings.borrow().options;
                         ui.set_preview_aspect(options.width as f32 / options.height as f32);
-                        let preview = image
-                            .map(|pixels| {
-                                let (width, height) = pixels.dimensions();
-                                Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
-                                    pixels.as_raw(),
-                                    width,
-                                    height,
-                                ))
-                            })
-                            .unwrap_or_default();
+                        let preview = image.map(encode).unwrap_or_default();
                         ui.set_preview(preview);
                         ui.set_preview_summary(if count > 0 {
                             format!("{count} 张 · {portraits} 张竖图").into()
@@ -739,6 +1073,16 @@ impl Controller {
                     ui.set_status(status.into());
                     ui.set_busy(false);
                 }
+                Ok(Event::PreferencesSaved(result)) => {
+                    self.pending_saves.set(self.pending_saves.get() - 1);
+                    match result {
+                        Err(error) => ui.set_status(error),
+                        Ok(()) if !ui.get_busy() && self.pending_saves.get() == 0 => {
+                            ui.set_status("设置已保存".into());
+                        }
+                        Ok(()) => {}
+                    }
+                }
                 Ok(Event::Finished(status)) => {
                     ui.set_status(status.into());
                     ui.set_busy(false);
@@ -755,6 +1099,7 @@ impl Controller {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    self.pending_saves.set(0);
                     ui.set_status("图片处理线程已经停止".into());
                     ui.set_busy(false);
                     self.output_pending.set(None);
@@ -763,8 +1108,8 @@ impl Controller {
             }
         }
         if !ui.get_busy() {
-            let output_pending = self.output_pending.get().is_some();
-            if !output_pending {
+            let writes_pending = self.writes_pending();
+            if !writes_pending {
                 self.timer.stop();
             }
             ui.set_reading(false);
@@ -776,16 +1121,16 @@ impl Controller {
                 }
             }
             let cancelled = self.stop_reading.load(Ordering::Relaxed);
-            let browse = self.browse_on_finish.replace(false);
+            let browse = self.browse_on_finish.take();
             if self.quit_pending.get() {
-                if !output_pending {
-                    let _ = slint::quit_event_loop();
+                if !writes_pending {
+                    let _ = self.ui().app.exit(0);
                 }
             } else if !self.hidden.get() && !cancelled {
                 if self.refresh_on_restore.replace(false) {
                     self.restore_preview();
-                } else if browse {
-                    self.browse(ui.get_page());
+                } else if let Some(page) = browse {
+                    self.browse(page);
                 }
             }
         }
@@ -795,6 +1140,7 @@ impl Controller {
         let ui = self.ui();
         (ui.get_screen_page() == 1 && !self.hidden.get()).then(|| Browse {
             page: page.max(0) as usize,
+            page_size: Some(self.library_page_size.get()),
             query: ui.get_library_query().to_string(),
             exclusion: match ui.get_library_exclusion_filter() {
                 1 => ExclusionFilter::Excluded,
@@ -818,13 +1164,13 @@ impl Controller {
         ui.set_screen_page(page);
         if page == 1 {
             if ui.get_busy() {
-                self.browse_on_finish.set(true);
+                self.browse_on_finish.set(Some(ui.get_page()));
             } else {
                 self.browse(ui.get_page());
             }
         } else {
             self.photos.borrow_mut().clear();
-            ui.set_photos(ModelRc::default());
+            ui.set_photos(vec![]);
         }
     }
 
@@ -849,8 +1195,7 @@ impl Controller {
                 tall: tile.bounds[3],
             })
             .collect();
-        self.ui()
-            .set_preview_images(ModelRc::from(images.as_slice()));
+        self.ui().set_preview_images(images);
     }
 
     fn change_exclusion(&self, path: PathBuf) -> bool {
@@ -892,15 +1237,13 @@ impl Controller {
 
     fn reveal_path(&self, path: &std::path::Path) {
         let path = path.to_owned();
-        let ui = self.ui.clone();
+        let ui = self.ui.app.clone();
         // Explorer and filesystem calls can block while the window must stay responsive.
         if let Err(error) = std::thread::Builder::new()
             .name("explorer-reveal".into())
             .spawn(move || {
                 if let Err(error) = platform::reveal(&path) {
-                    let _ = ui.upgrade_in_event_loop(move |ui| {
-                        ui.set_status(error.to_string().into());
-                    });
+                    let _ = ui.emit("state", json!({"status":error.to_string()}));
                 }
             })
         {
@@ -917,6 +1260,20 @@ impl Controller {
 
     fn store(self: &Rc<Self>, status: &str) {
         self.dispatch(Task::Store(self.settings.borrow().clone()), status);
+    }
+
+    fn writes_pending(&self) -> bool {
+        self.pending_saves.get() != 0 || self.output_pending.get().is_some()
+    }
+
+    fn save_preferences(self: &Rc<Self>) {
+        let task = Task::SavePreferences(self.settings.borrow().clone());
+        if self.tasks.send(task).is_err() {
+            self.ui().set_status("图片处理线程已经停止".into());
+            return;
+        }
+        self.pending_saves.set(self.pending_saves.get() + 1);
+        self.poll_worker();
     }
 
     fn show_schedule(&self) {
@@ -936,7 +1293,9 @@ impl Controller {
     }
 
     fn show_schedule_result(&self, status: &str) {
-        self.tray.set_status(format!("壁纸拼贴 · {status}").into());
+        if let Some(t) = self.ui().app.tray_by_id("tray") {
+            let _ = t.set_tooltip(Some(format!("壁纸拼贴 · {status}")));
+        }
     }
 
     fn show_current_output(&self) {
@@ -959,7 +1318,7 @@ impl Controller {
 
     fn commit_current_output(self: &Rc<Self>) {
         self.show_current_output();
-        self.store("正在更新当前壁纸输出…");
+        self.save_preferences();
     }
 
     fn update_schedule_interval(self: &Rc<Self>) {
@@ -974,7 +1333,7 @@ impl Controller {
     fn commit_schedule(self: &Rc<Self>) {
         self.show_schedule();
         self.arm_schedule();
-        self.store("正在保存定时设置…");
+        self.save_preferences();
     }
 
     fn arm_schedule(self: &Rc<Self>) {
@@ -988,7 +1347,7 @@ impl Controller {
     fn schedule_after(self: &Rc<Self>, duration: Duration) {
         let weak = Rc::downgrade(self);
         self.schedule_timer
-            .start(slint::TimerMode::SingleShot, duration, move || {
+            .start(TimerMode::SingleShot, duration, move || {
                 if let Some(controller) = weak.upgrade() {
                     if controller.ui().get_busy() {
                         controller.schedule_after(Duration::from_secs(2));
@@ -1031,17 +1390,14 @@ impl Controller {
             self.start_update_check(false);
         }
         let weak = Rc::downgrade(self);
-        self.update_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_secs(3600),
-            move || {
+        self.update_timer
+            .start(TimerMode::Repeated, Duration::from_secs(3600), move || {
                 if let Some(controller) = weak.upgrade()
                     && controller.update_due()
                 {
                     controller.start_update_check(false);
                 }
-            },
-        );
+            });
     }
 
     fn update_due(&self) -> bool {
@@ -1071,15 +1427,12 @@ impl Controller {
             return;
         }
         let weak = Rc::downgrade(self);
-        self.update_poll.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(200),
-            move || {
+        self.update_poll
+            .start(TimerMode::Repeated, Duration::from_millis(200), move || {
                 if let Some(controller) = weak.upgrade() {
                     controller.poll_update(manual);
                 }
-            },
-        );
+            });
     }
 
     fn poll_update(self: &Rc<Self>, manual: bool) {
@@ -1158,28 +1511,28 @@ impl Controller {
         if self.hidden.get() {
             return;
         }
-        if let Err(error) = self.tray.show() {
-            self.ui().set_status(error.to_string().into());
+
+        if self.ui().tray(true).is_err() {
             return;
         }
-        if self.ui().hide().is_err() {
-            let _ = self.tray.hide();
+        if self.ui().window().destroy().is_err() {
+            let _ = self.ui().tray(false);
             return;
         }
         self.hidden.set(true);
         let weak = Rc::downgrade(self);
         self.release_timer.start(
-            slint::TimerMode::SingleShot,
-            Duration::from_secs(120),
+            TimerMode::SingleShot,
+            Duration::from_millis(500),
             move || {
                 if let Some(controller) = weak.upgrade()
                     && controller.hidden.get()
                 {
                     let ui = controller.ui();
                     ui.set_has_preview(false);
-                    ui.set_preview(Image::default());
-                    ui.set_photos(ModelRc::default());
-                    ui.set_preview_images(ModelRc::default());
+                    ui.set_preview(String::new());
+                    ui.set_photos(vec![]);
+                    ui.set_preview_images(vec![]);
                     controller.photos.borrow_mut().clear();
                     controller.preview_tiles.borrow_mut().clear();
                     controller.refresh_on_restore.set(true);
@@ -1194,12 +1547,13 @@ impl Controller {
         if ui.show().is_err() {
             return;
         }
-        ui.window().set_minimized(false);
         self.hidden.set(false);
         self.release_timer.stop();
-        let _ = self.tray.hide();
+        let _ = ui.tray(false);
         if !self.loaded.get() || self.refresh_on_restore.get() {
-            ui.set_screen_page(0);
+            if ui.get_screen_page() == 1 {
+                self.browse_on_finish.set(Some(ui.get_page()));
+            }
             if ui.get_busy() {
                 self.refresh_on_restore.set(true);
             } else {
@@ -1224,8 +1578,8 @@ impl Controller {
         if ui.get_reading() {
             self.stop_reading.store(true, Ordering::Relaxed);
         }
-        if self.output_pending.get().is_none() && (!ui.get_busy() || ui.get_reading()) {
-            let _ = slint::quit_event_loop();
+        if !self.writes_pending() && (!ui.get_busy() || ui.get_reading()) {
+            let _ = self.ui().app.exit(0);
         }
     }
 
@@ -1259,6 +1613,7 @@ impl Controller {
         }
         let source = settings.sources.remove(index as usize);
         settings.disabled_folders.remove(&source);
+        settings.recursion_exceptions.remove(&source);
         drop(settings);
         self.show_sources();
         self.scan();
@@ -1273,9 +1628,6 @@ impl Controller {
             return;
         };
         if !settings.disabled_folders.remove(&source) {
-            if !source.is_dir() {
-                return;
-            }
             settings.disabled_folders.insert(source);
         }
         drop(settings);
@@ -1350,7 +1702,7 @@ impl Controller {
     fn pick_schedule_directory(self: &Rc<Self>) {
         let ui = self.ui();
         let directory = rfd::FileDialog::new()
-            .set_parent(&ui.window().window_handle())
+            .set_parent(&ui.window())
             .set_title("选择壁纸自动保存文件夹")
             .pick_folder();
         if let Some(directory) = directory {
@@ -1369,7 +1721,7 @@ impl Controller {
     fn pick_current_output_directory(self: &Rc<Self>) {
         let ui = self.ui();
         let directory = rfd::FileDialog::new()
-            .set_parent(&ui.window().window_handle())
+            .set_parent(&ui.window())
             .set_title("选择当前壁纸输出文件夹")
             .pick_folder();
         if let Some(directory) = directory {
@@ -1387,7 +1739,7 @@ impl Controller {
     #[cfg(windows)]
     fn choose_sources(self: &Rc<Self>, folder: bool) {
         let ui = self.ui();
-        let dialog = rfd::FileDialog::new().set_parent(&ui.window().window_handle());
+        let dialog = rfd::FileDialog::new().set_parent(&ui.window());
         let paths = if folder {
             dialog
                 .set_title("选择图片文件夹")
@@ -1409,10 +1761,8 @@ impl Controller {
             }
         }
         if settings.sources.len() != before {
-            let last = settings.sources.len() as i32 - 1;
             drop(settings);
             self.show_sources();
-            ui.set_source_index(last);
             self.scan();
         }
     }
@@ -1428,7 +1778,7 @@ impl Controller {
             &[extension]
         };
         let Some(path) = rfd::FileDialog::new()
-            .set_parent(&ui.window().window_handle())
+            .set_parent(&ui.window())
             .set_title("导出拼贴壁纸")
             .set_file_name(format!("壁纸拼贴.{extension}"))
             .add_filter(format.name(), extensions)
@@ -1459,116 +1809,5 @@ impl Controller {
     #[cfg(not(windows))]
     fn save(self: &Rc<Self>) {
         self.ui().set_status("导出对话框仅在 Windows 上可用".into());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::fit_source_path;
-    use unicode_segmentation::UnicodeSegmentation;
-
-    fn width(text: &str) -> f32 {
-        text.graphemes(true)
-            .map(|grapheme| {
-                if grapheme.chars().all(|character| character.is_ascii()) {
-                    6.0
-                } else {
-                    12.0
-                }
-            })
-            .sum()
-    }
-
-    fn assert_elision_of(path: &str, fitted: &str, available: f32) {
-        assert!(
-            width(fitted) <= available,
-            "{fitted:?} is wider than {available}"
-        );
-        let Some(index) = fitted.find('…') else {
-            assert_eq!(fitted, path);
-            return;
-        };
-        let head = &fitted[..index];
-        let tail = &fitted[index + '…'.len_utf8()..];
-        assert!(path.starts_with(head), "{fitted:?} keeps a leading slice");
-        assert!(path.ends_with(tail), "{fitted:?} keeps a trailing slice");
-        assert!(
-            head.len() + tail.len() < path.len(),
-            "{fitted:?} elides nothing"
-        );
-        let boundaries: Vec<_> = path
-            .grapheme_indices(true)
-            .map(|(index, _)| index)
-            .chain([path.len()])
-            .collect();
-        assert!(boundaries.binary_search(&head.len()).is_ok());
-        assert!(boundaries.binary_search(&(path.len() - tail.len())).is_ok());
-    }
-
-    const LONG: &str = r"C:\Users\Alice\Pictures\三次元\表\2026年\1~7月";
-
-    #[test]
-    fn keeps_whole_path_when_it_fits() {
-        let fitted = fit_source_path(LONG, width(LONG), width);
-        assert_eq!(fitted, LONG);
-    }
-
-    #[test]
-    fn uses_the_space_left_by_whole_components() {
-        let expected = r"C:\Users\Alice\Pictures\…\2026年\1~7月";
-        let fitted = fit_source_path(LONG, width(expected), width);
-        assert_eq!(fitted, expected);
-    }
-
-    #[test]
-    fn keeps_leading_and_trailing_components_when_narrow() {
-        let expected = r"C:\…\1~7月";
-        let fitted = fit_source_path(LONG, width(expected), width);
-        assert_eq!(fitted, expected);
-    }
-
-    #[test]
-    fn shortens_a_long_component_from_its_middle() {
-        let path = r"C:\Users\Alice\Pictures\WallpapersAndScreenshotsBackup\2026年\1~7月";
-        let fitted = fit_source_path(path, 250.0, width);
-        assert_elision_of(path, &fitted, 250.0);
-        assert!(fitted.contains(r"Pictures\W"), "{fitted}");
-        assert!(fitted.ends_with(r"2026年\1~7月"), "{fitted}");
-    }
-
-    #[test]
-    fn never_splits_a_grapheme() {
-        let path = r"C:\图片\👨‍👩‍👧‍👦家庭\2026年\1~7月";
-        for available in (40..=320).step_by(10) {
-            let fitted = fit_source_path(path, available as f32, width);
-            assert_elision_of(path, &fitted, available as f32);
-        }
-    }
-
-    #[test]
-    fn fits_at_source_row_widths() {
-        let minimum_panel_width = fit_source_path(LONG, 149.0, width);
-        let maximum_panel_width = fit_source_path(LONG, 215.0, width);
-        assert_elision_of(LONG, &minimum_panel_width, 149.0);
-        assert_elision_of(LONG, &maximum_panel_width, 215.0);
-        assert!(
-            maximum_panel_width.chars().count() >= minimum_panel_width.chars().count(),
-            "{maximum_panel_width:?} at 215px shows less than {minimum_panel_width:?} at 149px"
-        );
-    }
-
-    #[test]
-    fn shows_more_path_in_a_wider_row() {
-        let mut previous = 0;
-        for available in (30..=300).step_by(5) {
-            let fitted = fit_source_path(LONG, available as f32, width);
-            assert_elision_of(LONG, &fitted, available as f32);
-            let kept = fitted.chars().count();
-            assert!(
-                kept >= previous,
-                "{fitted:?} at {available} shows less than before"
-            );
-            previous = kept;
-        }
     }
 }

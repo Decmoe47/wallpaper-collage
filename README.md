@@ -13,7 +13,7 @@
 - **导出与应用**：按主显示器分辨率或自定义尺寸生成壁纸，可导出 PNG、JPEG、WebP，也可以直接设为 Windows 桌面壁纸。
 - **定时生成**：按设定间隔重新拼贴，可自动更换桌面壁纸，或将结果保存到指定目录；支持最小化到系统托盘。
 - **检查更新**：关于页面可手动检查 GitHub 上的最新版本，有新版时直接打开下载页面；每周也会自动检查一次。
-- **低内存占用**：基于 Rust + Slint 构建，无需 Chromium 或 Electron 运行时，在保持功能完整的同时，兼顾低内存占用与流畅的运行体验。
+- **后台运行**：缩到托盘后销毁 WebView2 窗口，Rust 后台继续执行定时任务。
 
 ## 下载
 
@@ -21,7 +21,7 @@
 
 `wallpaper-collage-windows-x64.exe`
 
-适用于 Windows 10 / 11（x64）。程序无需安装，下载后直接运行。
+适用于 Windows 10 / 11（x64）。需要 Microsoft Edge WebView2 Runtime。程序无需安装，下载后直接运行。
 
 如果启动时提示缺少 `VCRUNTIME140.dll`，请安装微软提供的 [Visual C++ x64 运行库](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist)。
 
@@ -38,9 +38,11 @@ Windows 将设置和图片索引保存在 `%LOCALAPPDATA%\WallpaperCollage`，�
 
 ## 构建
 
-项目使用 Rust 和 Slint。构建 Windows 版本需要 Rust MSVC 工具链、Visual Studio C++ 生成工具及 Windows SDK。
+项目使用 Rust 和 Tauri 2 + React + Fluent UI v9。构建 Windows 版本需要 Node.js 22.12+、Rust MSVC 工具链、Visual Studio C++ 生成工具及 Windows SDK。
 
 ```powershell
+npm ci
+npm run build
 cargo build --release --locked
 cargo test --locked
 ```
