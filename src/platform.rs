@@ -283,10 +283,18 @@ pub fn open_url(url: &str) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn copy_path(path: &str) -> io::Result<()> {
+pub fn copy_image(path: &Path) -> io::Result<()> {
+    let pixels = crate::catalog::decode_path(path)
+        .map_err(io::Error::other)?
+        .into_rgba8();
+    let image = arboard::ImageData {
+        width: pixels.width() as usize,
+        height: pixels.height() as usize,
+        bytes: pixels.as_raw().as_slice().into(),
+    };
     arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.set_text(path))
-        .map_err(|error| io::Error::other(format!("无法复制路径：{error}")))
+        .and_then(|mut clipboard| clipboard.set_image(image))
+        .map_err(io::Error::other)
 }
 
 #[cfg(windows)]
@@ -366,8 +374,8 @@ pub fn reveal(_path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn copy_path(_path: &str) -> io::Result<()> {
-    Err(io::Error::other("仅 Windows 支持复制路径"))
+pub fn copy_image(_path: &Path) -> io::Result<()> {
+    Err(io::Error::other("仅 Windows 支持复制图片"))
 }
 
 #[cfg(not(windows))]

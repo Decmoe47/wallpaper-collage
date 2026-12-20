@@ -590,10 +590,9 @@ mod tests {
 
         let linked_wallpaper = identity(&current);
         settings.current_output.mode = OutputMode::Copy;
-        tasks.send(Task::Store(settings.clone())).unwrap();
+        tasks.send(Task::SavePreferences(settings.clone())).unwrap();
         let id = output_pending(receive());
-        assert!(matches!(receive(), Event::Library { .. }));
-        assert!(matches!(receive(), Event::Finished(status) if status == "设置已保存"));
+        assert!(matches!(receive(), Event::PreferencesSaved(Ok(()))));
         output_finished(receive(), id);
         assert!(!data.join(WALLPAPER).exists());
         assert!(identity(&current) != linked_wallpaper);

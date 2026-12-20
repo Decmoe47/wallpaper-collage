@@ -1,0 +1,11 @@
+{
+  "productName": "Wallpaper Collage",
+  "identifier": "com.decmoe47.wallpaper-collage",
+  "build": {
+    "frontendDist": "dist",
+    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:5173"
+  },
+  "bundle": { "active": false, "icon": ["assets/app.ico"] }
+}

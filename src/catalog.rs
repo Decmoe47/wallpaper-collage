@@ -63,7 +63,7 @@ impl Catalog {
     pub fn scan(
         &mut self,
         sources: &[PathBuf],
-        recursive: bool,
+        recursive: impl Fn(&Path) -> bool,
         is_generated: impl Fn(&Path) -> bool,
         stop: &AtomicBool,
         mut progress: impl FnMut(usize),
@@ -71,14 +71,17 @@ impl Catalog {
         let mut assets = Vec::new();
         let mut skipped = 0;
         let mut seen = HashSet::new();
-        let mut pending: Vec<_> = sources.iter().cloned().map(|path| (path, None)).collect();
+        let mut pending: Vec<_> = sources
+            .iter()
+            .map(|path| (path.clone(), None, recursive(path)))
+            .collect();
         let mut next_cache = BTreeMap::new();
         let data_directory = self
             .metadata_path
             .parent()
             .and_then(|path| path.canonicalize().ok());
 
-        while let Some((path, info)) = pending.pop() {
+        while let Some((path, info, recursive)) = pending.pop() {
             check_stop(stop)?;
             let (path, info) = if let Some(info) = info {
                 (path, info)
@@ -95,7 +98,8 @@ impl Catalog {
                 }
             };
             if info.is_dir() {
-                if data_directory.as_ref() == Some(&path) || !seen.insert(path.clone()) {
+                if data_directory.as_ref() == Some(&path) || !seen.insert((path.clone(), recursive))
+                {
                     continue;
                 }
                 match fs::read_dir(&path) {
@@ -103,7 +107,9 @@ impl Catalog {
                         for entry in entries {
                             check_stop(stop)?;
                             match entry.and_then(|entry| scan_entry(entry, recursive)) {
-                                Ok(Some(child)) => pending.push(child),
+                                Ok(Some((child, metadata))) => {
+                                    pending.push((child, metadata, recursive))
+                                }
                                 Ok(None) => {}
                                 Err(_) => skipped += 1,
                             }
@@ -273,7 +279,11 @@ pub fn decode(asset: &Asset) -> image::ImageResult<image::DynamicImage> {
     if fingerprint(&asset.path.metadata()?) != asset.fingerprint {
         return Err(io::Error::other("图片文件已更改，请刷新来源后重试").into());
     }
-    let mut decoder = reader(&asset.path)?.into_decoder()?;
+    decode_path(&asset.path)
+}
+
+pub fn decode_path(path: &Path) -> image::ImageResult<image::DynamicImage> {
+    let mut decoder = reader(path)?.into_decoder()?;
     let (width, height) = decoder.dimensions();
     check_source_size(width, height)?;
     let orientation = decoder.orientation()?;

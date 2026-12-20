@@ -1,0 +1,565 @@
+* {
+  user-select: none !important;
+}
+body {
+  margin: 0;
+}
+:root {
+  --motion-state: 100ms;
+  --motion-enter: 150ms;
+  --motion-pane: 200ms;
+  --motion-ease-in: cubic-bezier(0.8, 0, 0.78, 1);
+  --motion-ease-out: cubic-bezier(0.33, 0, 0.1, 1);
+  --motion-ease-in-out: cubic-bezier(0.33, 0, 0.67, 1);
+}
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: #f5f6f7;
+  color: #242424;
+}
+.top,
+.pager,
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.top {
+  padding: 4px 12px;
+  background: #f0f3f3;
+}
+.shell > .fui-Toolbar {
+  background: white;
+  padding: 8px 16px;
+  border-block: 1px solid #e5e5e5;
+  gap: 6px;
+}
+main,
+.canvas,
+.library,
+.grid,
+.grow {
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+}
+main {
+  display: flex;
+  overflow: hidden;
+}
+.canvas {
+  padding: 24px;
+  display: flex;
+}
+.stage {
+  flex: 1;
+  container-type: size;
+  display: grid;
+  place-items: center;
+}
+.frame {
+  position: relative;
+  box-shadow: 0 4px 16px #0002;
+}
+.frame img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.empty,
+.controls,
+article,
+.library {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.empty {
+  align-items: center;
+}
+.empty > svg {
+  color: #246e5b;
+}
+aside {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--colorNeutralBackground1);
+  border-left: 1px solid var(--colorNeutralStroke2);
+  box-shadow: var(--shadow2);
+  min-width: 0;
+}
+.panelHeading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+}
+.panelHeading #panel-title {
+  font-size: var(--fontSizeBase400);
+}
+.controls {
+  padding: 10px 16px 16px;
+  gap: 6px;
+  overflow: auto;
+}
+.controls > * {
+  flex-shrink: 0;
+}
+.controls .sourceTools {
+  width: max-content;
+  padding: 0;
+  margin-inline: -6px;
+}
+.sourceTools .fui-ToolbarButton {
+  padding-inline: 6px;
+  font-weight: var(--fontWeightRegular);
+}
+.sourceTools > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.splitter {
+  position: absolute;
+  inset: 0 auto 0 -5px;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 1;
+}
+.splitter:is(:hover, :active, :focus-visible)::before {
+  content: "";
+  position: absolute;
+  inset: 0 3px;
+  background: var(--colorBrandStroke1);
+}
+.sources .controls {
+  flex: 1;
+}
+.sources .sourceList {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusLarge);
+}
+.sourceList li {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 2px 4px;
+  border-radius: var(--borderRadiusMedium);
+}
+.sourceList li:hover {
+  background: var(--colorNeutralBackground1Hover);
+}
+.sourceList .grow {
+  margin-inline-end: 8px;
+  text-overflow: clip;
+}
+.disabledSource .grow {
+  color: var(--colorNeutralForegroundDisabled);
+}
+.sourceList button[aria-pressed="true"] {
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandForeground1);
+}
+.shell .fui-Dropdown {
+  min-width: 108px;
+}
+.shell > .fui-Toolbar .fui-Dropdown {
+  width: 148px;
+}
+.controls > b:not(:first-child) {
+  border-top: 1px solid var(--colorNeutralStroke2);
+  margin-top: 4px;
+  padding-top: 12px;
+}
+.controls .fui-Switch,
+.settings .fui-Switch {
+  justify-content: space-between;
+  align-items: center;
+}
+.shell .fui-Switch__label {
+  padding-inline: 0;
+}
+.shell .fui-Switch__indicator {
+  margin-inline-end: 0;
+}
+.controls .row button {
+  min-width: 0;
+  padding-inline: 8px;
+}
+.grow,
+small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row .fui-Input,
+.fui-SpinButton {
+  width: 76px !important;
+  min-width: 0 !important;
+}
+.row input {
+  min-width: 0;
+}
+.tile {
+  position: absolute;
+  background: transparent;
+  border: none;
+}
+.tile:hover {
+  outline: 2px solid white;
+  outline-offset: -3px;
+}
+.library {
+  padding: 16px;
+}
+.grid {
+  display: grid;
+  gap: 12px;
+  overflow: clip;
+}
+.photo {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  min-width: 0;
+  color: inherit;
+  font: inherit;
+  background: white;
+  border: 1px solid #ddd;
+  border-radius: 5px;
+  overflow: hidden;
+  padding: 6px;
+  cursor: pointer;
+}
+.photo:hover {
+  border-color: #246e5b;
+}
+.photo img {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  height: 0;
+  object-fit: contain;
+}
+.photo .excluded {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+}
+.photoName {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Three 32px options, list padding and clearance below the trigger. */
+.controls:has(.fui-Dropdown [aria-expanded="true"]) {
+  padding-bottom: 120px;
+}
+.controls .fui-Dropdown {
+  scroll-margin-bottom: 120px;
+}
+.shell .fui-Dropdown {
+  border: 1px solid rgb(0 0 0 / 6%);
+  border-bottom-color: rgb(0 0 0 / 44%);
+  border-radius: 4px;
+  background: rgb(255 255 255 / 75%);
+}
+.shell .fui-Dropdown::after {
+  display: none;
+}
+.shell .fui-Dropdown:not(:has(:disabled)):hover {
+  background: rgb(0 0 0 / 3%);
+}
+.shell .fui-Dropdown:has([aria-expanded="true"], :active) {
+  border-bottom-color: rgb(0 0 0 / 10%);
+  background: rgb(0 0 0 / 5%);
+}
+.shell .fui-Dropdown:has(:focus-visible) {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: 1px;
+}
+.shell .fui-Dropdown__expandIcon svg {
+  font-size: 16px;
+}
+.shell .fui-Dropdown:has([aria-expanded="true"]) .fui-Dropdown__expandIcon svg {
+  transform: rotate(180deg);
+}
+.photoMenu.fui-MenuPopover,
+.fui-Dropdown__listbox.fui-Listbox,
+.fui-Tooltip__content[role="tooltip"] {
+  box-sizing: border-box;
+  padding: 4px;
+  border: 1px solid rgb(0 0 0 / 12%);
+  border-radius: 8px;
+  background: rgb(249 249 249 / 90%);
+  backdrop-filter: blur(28px) saturate(150%);
+  box-shadow: 0 8px 16px rgb(0 0 0 / 14%), 0 2px 4px rgb(0 0 0 / 8%);
+  color: var(--colorNeutralForeground1);
+  gap: 0;
+}
+.fui-Tooltip__content[role="tooltip"] {
+  padding: 6px 10px;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+.photoMenu.fui-MenuPopover {
+  min-width: 196px;
+  max-width: min(360px, 95vw);
+  max-height: 95vh;
+  overflow: auto;
+}
+.photoMenu .fui-MenuGroupHeader.filename {
+  display: block;
+  height: auto;
+  padding: 6px 12px;
+  color: var(--colorNeutralForeground2);
+  font: 400 12px/18px "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.photoMenu .fui-MenuDivider {
+  margin: 4px -4px;
+  background: rgb(0 0 0 / 8%);
+}
+.photoMenu .fui-MenuItem__icon {
+  width: 16px;
+  height: 16px;
+  margin-inline-end: 12px;
+  font-size: 16px;
+}
+.photoMenu .fui-MenuItem,
+.fui-Dropdown__listbox .fui-Option,
+.shell .fui-Dropdown__button {
+  font: 400 14px/20px "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif;
+}
+.photoMenu .fui-MenuItem,
+.fui-Dropdown__listbox .fui-Option {
+  position: relative;
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: default;
+}
+.fui-Dropdown__listbox .fui-Option__checkIcon {
+  display: none;
+}
+.fui-Dropdown__listbox .fui-Option[aria-selected="true"]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  top: calc(50% - 8px);
+  width: 3px;
+  height: 16px;
+  border-radius: 2px;
+  background: var(--colorBrandBackground);
+}
+.photoMenu .fui-MenuItem[aria-disabled="true"] {
+  color: var(--colorNeutralForegroundDisabled);
+}
+.photoMenu .fui-MenuItem:not([aria-disabled="true"]):hover,
+.fui-Dropdown__listbox .fui-Option:is(:hover, [aria-selected="true"]) {
+  background: rgb(0 0 0 / 4%);
+}
+.fui-Dropdown__listbox .fui-Option[aria-selected="true"]:hover {
+  background: rgb(0 0 0 / 7%);
+}
+.photoMenu .fui-MenuItem:not([aria-disabled="true"]):active,
+.fui-Dropdown__listbox .fui-Option:active {
+  color: var(--colorNeutralForeground2);
+  background: rgb(0 0 0 / 2%);
+}
+@media (forced-colors: active) {
+  .fui-Dropdown__listbox .fui-Option[aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+article {
+  width: min(740px, 90%);
+  margin: 0 auto;
+  padding: 28px 16px;
+  overflow: auto;
+}
+article > * {
+  flex-shrink: 0;
+}
+.settings {
+  scrollbar-gutter: stable both-edges;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 18px max(24px, (100% - 740px) / 2);
+  gap: 0;
+}
+.settings h2 {
+  font: var(--fontWeightSemibold) var(--fontSizeBase300)/var(--lineHeightBase300) var(--fontFamilyBase);
+  margin: 24px 0 8px;
+}
+.settingGroup {
+  background: var(--colorNeutralBackground1);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusXLarge);
+  overflow: hidden;
+}
+.settingGroup + .settingGroup {
+  margin-top: 6px;
+}
+.settingLine {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 64px;
+  padding: 0 20px;
+}
+.settingLine > svg {
+  font-size: 22px;
+}
+.settingLine .fui-Switch {
+  flex: 1;
+}
+.settingLine + *, .settingChildren > * + * {
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+.settingChildren {
+  background: var(--colorNeutralBackground2);
+  padding: 0 20px 0 58px;
+}
+.settingChildren > * {
+  display: flex;
+  min-height: 48px;
+  padding-block: 4px;
+  align-items: center;
+}
+.settingGroup .fui-Dropdown {
+  width: 156px;
+}
+.settingGroup .fui-Caption1 {
+  display: block;
+  margin-top: 2px;
+  color: var(--colorNeutralForeground2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+summary.settingLine {
+  cursor: pointer;
+  min-height: 72px;
+}
+summary.settingLine:hover {
+  background: var(--colorNeutralBackground1Hover);
+}
+summary.settingLine:focus-visible {
+  outline-offset: -3px;
+}
+summary.settingLine > svg:last-child {
+  font-size: 16px;
+}
+details[open] summary > svg:last-child {
+  transform: rotate(180deg);
+}
+:is(article, .controls, .grid, .sourceList)::-webkit-scrollbar {
+  width: 10px;
+}
+:is(article, .controls, .grid, .sourceList)::-webkit-scrollbar-thumb {
+  background: var(--colorNeutralStrokeAccessible) content-box;
+  border: 3px solid transparent;
+  border-radius: 8px;
+}
+:is(article, .controls, .grid, .sourceList)::-webkit-scrollbar-thumb:hover {
+  border-width: 1px;
+}
+footer {
+  position: relative;
+  background: white;
+  border-top: 1px solid #ddd;
+  padding: 6px 16px;
+  font-size: 12px;
+}
+footer .row {
+  height: 26px;
+}
+footer .fui-ProgressBar {
+  position: absolute;
+  inset: 0 0 auto;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  main > aside {
+    transition: width var(--motion-pane) var(--motion-ease-out);
+  }
+  main > :is(.canvas, .library, article),
+  .scheduleChildren,
+  .photo .excluded,
+  .fui-Tooltip__content[role="tooltip"] {
+    animation: content-enter var(--motion-enter) var(--motion-ease-out);
+  }
+  .fui-Dropdown__listbox.fui-Listbox {
+    opacity: 1;
+    translate: 0 0;
+    transition: opacity var(--motion-enter) var(--motion-ease-out),
+      translate var(--motion-enter) var(--motion-ease-out);
+  }
+  @starting-style {
+    .fui-Dropdown__listbox.fui-Listbox {
+      opacity: 0;
+      translate: 0 -5px;
+    }
+    .fui-Dropdown__listbox.fui-Listbox[data-popper-placement^="top"] {
+      translate: 0 5px;
+    }
+  }
+  .shell .fui-Dropdown__expandIcon svg {
+    transition: transform var(--motion-enter) var(--motion-ease-in-out);
+  }
+  .shell .fui-Dropdown,
+  .photo {
+    transition: background-color var(--motion-state) var(--motion-ease-in-out),
+      border-color var(--motion-state) var(--motion-ease-in-out);
+  }
+  .photoMenu .fui-MenuItem,
+  .fui-Dropdown__listbox .fui-Option,
+  summary.settingLine {
+    transition: background-color var(--motion-state) var(--motion-ease-in-out);
+  }
+  .photo img {
+    transition: opacity var(--motion-enter) var(--motion-ease-in-out);
+  }
+  summary.settingLine > svg:last-child {
+    transition: transform var(--motion-pane) var(--motion-ease-in-out);
+  }
+  @supports selector(details::details-content) and (interpolate-size: allow-keywords) {
+    details.settingGroup::details-content {
+      interpolate-size: allow-keywords;
+      height: 0;
+      opacity: 0;
+      overflow: clip;
+      transition: height var(--motion-enter) var(--motion-ease-in),
+        opacity var(--motion-state) var(--motion-ease-in),
+        content-visibility var(--motion-enter) allow-discrete;
+    }
+    details.settingGroup[open]::details-content {
+      height: auto;
+      opacity: 1;
+      transition-duration: var(--motion-pane);
+      transition-timing-function: var(--motion-ease-out);
+    }
+  }
+}
+
+@keyframes content-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}

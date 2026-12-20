@@ -26,6 +26,7 @@ pub struct Settings {
     pub disabled_folders: HashSet<PathBuf>,
     pub excluded: HashSet<PathBuf>,
     pub recursive: bool,
+    pub recursion_exceptions: HashSet<PathBuf>,
     pub options: Options,
     pub format: Format,
     pub schedule: Schedule,
@@ -77,6 +78,7 @@ impl Default for Settings {
             disabled_folders: HashSet::new(),
             excluded: HashSet::new(),
             recursive: true,
+            recursion_exceptions: HashSet::new(),
             options: options.sanitize(),
             format: Format::Png,
             schedule: Schedule::default(),
@@ -100,6 +102,7 @@ pub enum Task {
         browse: Option<Browse>,
     },
     Store(Settings),
+    SavePreferences(Settings),
     Redraw,
     Release,
     Scheduled {
@@ -125,6 +128,7 @@ impl Task {
 #[derive(Clone, Default)]
 pub struct Browse {
     pub page: usize,
+    pub page_size: Option<usize>,
     pub query: String,
     pub exclusion: ExclusionFilter,
 }
@@ -153,10 +157,12 @@ pub enum Event {
         sources: Vec<PathBuf>,
         disabled_folders: HashSet<PathBuf>,
         recursive: bool,
+        recursion_exceptions: HashSet<PathBuf>,
     },
     Library {
         photos: Vec<Photo>,
         page: usize,
+        page_size: usize,
         pages: usize,
         total: usize,
         matched: usize,
@@ -171,6 +177,7 @@ pub enum Event {
         status: String,
     },
     Finished(String),
+    PreferencesSaved(Result<(), String>),
     Scheduled(String),
     OutputPending(u64),
     OutputFinished {
@@ -349,6 +356,7 @@ impl Worker {
     }
 
     fn run(&mut self, task: Task, events: &Sender<Event>) -> bool {
+        let preferences_only = matches!(task, Task::SavePreferences(_));
         match task {
             Task::Scan {
                 settings,
@@ -407,22 +415,33 @@ impl Worker {
                 self.output.submit(output);
                 sent
             }
-            Task::Store(settings) => {
+            Task::Store(settings) | Task::SavePreferences(settings) => {
                 let output_changed = settings.current_output != self.settings.current_output
-                    || (settings.current_output.directory.is_some()
+                    || (!preferences_only
+                        && settings.current_output.directory.is_some()
                         && settings.format != self.settings.format);
-                self.update_settings(settings);
-                let status = match self.save_settings() {
-                    Ok(()) => "设置已保存".into(),
-                    Err(error) => write_error("设置", &error),
-                };
+                if preferences_only {
+                    self.settings.close_to_tray = settings.close_to_tray;
+                    self.settings.schedule = settings.schedule;
+                    self.settings.current_output = settings.current_output;
+                } else {
+                    self.update_settings(settings);
+                }
+                let result = self
+                    .save_settings()
+                    .map_err(|error| write_error("设置", &error));
                 let output = if output_changed {
                     self.prepare_output(None, events)
                 } else {
                     None
                 };
-                let sent = events.send(self.library(None)).is_ok()
-                    && events.send(Event::Finished(status)).is_ok();
+                let sent = if preferences_only {
+                    events.send(Event::PreferencesSaved(result)).is_ok()
+                } else {
+                    let status = result.err().unwrap_or_else(|| "设置已保存".into());
+                    events.send(self.library(None)).is_ok()
+                        && events.send(Event::Finished(status)).is_ok()
+                };
                 self.output.submit(output);
                 sent
             }
@@ -529,7 +548,7 @@ impl Worker {
         let destination = &self.output.destination;
         let result = self.catalog.scan(
             &settings.sources,
-            settings.recursive,
+            |path| settings.recursive ^ settings.recursion_exceptions.contains(path),
             |path| {
                 generated_files.contains(path)
                     || current_output::generated_parent(path).is_some_and(|parent| {
@@ -562,6 +581,7 @@ impl Worker {
                 sources: self.settings.sources.clone(),
                 disabled_folders: self.settings.disabled_folders.clone(),
                 recursive: self.settings.recursive,
+                recursion_exceptions: self.settings.recursion_exceptions.clone(),
             })
             .is_ok()
     }
@@ -631,12 +651,13 @@ impl Worker {
             })
             .unwrap_or_default();
         let matched = matching.len();
-        let pages = matched.div_ceil(PAGE_SIZE);
+        let page_size = browse.and_then(|browse| browse.page_size).unwrap_or(PAGE_SIZE);
+        let pages = matched.div_ceil(page_size);
         let page = browse.map_or(0, |browse| browse.page.min(pages.saturating_sub(1)));
         let photos = matching
             .into_iter()
-            .skip(page * PAGE_SIZE)
-            .take(PAGE_SIZE)
+            .skip(page * page_size)
+            .take(page_size)
             .take_while(|_| !self.stop.load(Ordering::Relaxed))
             .map(|asset| {
                 let excluded_by_folder = excluded_by_folder(&asset.path);
@@ -662,6 +683,7 @@ impl Worker {
         Event::Library {
             photos,
             page,
+            page_size,
             pages,
             total,
             matched,
@@ -872,6 +894,41 @@ mod tests {
     use super::*;
     use image::{ImageEncoder, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn preference_saves_are_ordered_and_do_not_refresh_the_library() {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data = std::env::temp_dir().join(format!("wallpaper-prefs-{id}"));
+        let (tasks, events, _) = start(data.clone(), Settings::default());
+        for minutes in [15, 30, 45] {
+            let mut settings = Settings::default();
+            settings.schedule.minutes = minutes;
+            settings.close_to_tray = true;
+            tasks.send(Task::SavePreferences(settings)).unwrap();
+        }
+        for _ in 0..3 {
+            assert!(matches!(
+                events.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Event::PreferencesSaved(Ok(()))
+            ));
+        }
+        let file = data.join("settings.json");
+        let saved: Settings = catalog::read_json(&file).unwrap();
+        assert_eq!(saved.schedule.minutes, 45);
+        assert!(saved.close_to_tray);
+
+        // A regular file cannot serve as the settings directory.
+        let (tasks, events, _) = start(file, Settings::default());
+        tasks.send(Task::SavePreferences(saved)).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::PreferencesSaved(Err(_))
+        ));
+        fs::remove_dir_all(data).unwrap();
+    }
 
     #[test]
     fn preview_and_library_remain_available_while_only_the_latest_output_is_written() {
@@ -1133,6 +1190,7 @@ mod tests {
                 seed: 42,
                 browse: Some(Browse {
                     page: 0,
+                    page_size: None,
                     query: "PORTRAIT".into(),
                     exclusion: ExclusionFilter::Excluded,
                 }),
@@ -1151,6 +1209,55 @@ mod tests {
         assert!(matches!(receive(), Event::Preview { image: None, .. }));
         drop(tasks);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn per_source_recursion_survives_settings_round_trip() {
+        let root = std::env::temp_dir().join(format!(
+            "wallpaper-recursion-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let a = root.join("a");
+        let b = root.join("b");
+        for folder in [&a, &b] {
+            fs::create_dir_all(folder.join("nested")).unwrap();
+            for name in ["top.bmp", "nested/sub.bmp"] {
+                RgbImage::new(64, 48).save(folder.join(name)).unwrap();
+            }
+        }
+        let settings = Settings {
+            sources: vec![a.clone(), b.clone()],
+            recursion_exceptions: HashSet::from([a.clone()]),
+            ..Settings::default()
+        };
+        let mut settings: Settings =
+            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        let (events, _receiver) = channel();
+        let mut worker = Worker::new(
+            root.join("data"),
+            settings.clone(),
+            Arc::new(AtomicBool::new(false)),
+            events.clone(),
+        );
+        for (default, included) in [(true, b), (false, a)] {
+            settings.recursive = default;
+            worker.scan(&settings, &events).unwrap().unwrap();
+            assert_eq!(worker.catalog.assets.len(), 3);
+            let child = included.join("nested/sub.bmp").canonicalize().unwrap();
+            assert!(
+                worker
+                    .catalog
+                    .assets
+                    .iter()
+                    .any(|asset| asset.path == child)
+            );
+        }
+        drop(worker);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
