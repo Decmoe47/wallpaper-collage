@@ -75,9 +75,16 @@ type Source = { path: string; disabled: boolean; folder: boolean; recursive: boo
 
 const MenuMotion = createPresenceComponent({
   enter: {
-    keyframes: [{ opacity: 0, scale: "0.98" }, { opacity: 1, scale: "1" }],
+    // Use the same placement direction as Fluent UI's default menu motion.
+    keyframes: [
+      {
+        opacity: 0,
+        translate: "calc(var(--fui-positioning-slide-direction-x, 0px) * 6) calc(var(--fui-positioning-slide-direction-y, 0px) * 6)",
+      },
+      { opacity: 1, translate: "0px 0px" },
+    ],
     duration: motionTokens.durationFast,
-    easing: motionTokens.curveDecelerateMin,
+    easing: motionTokens.curveDecelerateMid,
   },
   exit: [],
 });
