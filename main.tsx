@@ -368,19 +368,31 @@ function App() {
       }
     />
   );
-  const spin = (key: string, min: number, max: number, step = 1) => (
-    <SpinButton
-      aria-label={key}
-      disabled={busy}
-      min={min}
-      max={max}
-      step={step}
-      value={s[key]}
-      onChange={(_, d) =>
-        send("change_" + key, d.value ?? Number(d.displayValue))
-      }
-    />
-  );
+  const spin = (key: string, min: number, max: number, step = 1) => {
+    const stepButton = (direction: number) => ({
+      // A preview can disable the button before mouseup reaches Fluent's repeat handler.
+      onMouseDownCapture: (event: React.MouseEvent<HTMLButtonElement>) => event.stopPropagation(),
+      onClick: () => {
+        const value = Math.min(max, Math.max(min, s[key] + direction * step));
+        if (value !== s[key]) send("change_" + key, value);
+      },
+    });
+    return (
+      <SpinButton
+        aria-label={key}
+        disabled={busy}
+        min={min}
+        max={max}
+        step={step}
+        value={s[key]}
+        incrementButton={stepButton(1)}
+        decrementButton={stepButton(-1)}
+        onChange={(_, d) =>
+          send("change_" + key, d.value ?? Number(d.displayValue))
+        }
+      />
+    );
+  };
   const photo = (p: Photo, j: number, library = false) => (
     <Menu key={j} openOnContext surfaceMotion={{
       children: (_, { children, ...motion }) => <MenuMotion {...motion}>{children}</MenuMotion>,
