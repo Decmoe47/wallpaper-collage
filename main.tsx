@@ -72,6 +72,22 @@ type Photo = {
   tall: number;
 };
 type Source = { path: string; disabled: boolean; folder: boolean; recursive: boolean };
+const historySourceLabels = {
+  manual: "手动重新拼贴",
+  scheduled: "定时自动生成",
+  preview_update: "调整后生成",
+  unknown: "来源未知",
+};
+type HistoryGroup = {
+  generated_at: number;
+  source: keyof typeof historySourceLabels;
+  count: number;
+  photos: Photo[];
+};
+type PhotoView = "preview" | "library" | "history";
+
+const placeholderThumbnail =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 70'%3E%3Crect width='100%25' height='100%25' fill='%23eee'/%3E%3Cpath d='M20 52l18-20 12 12 10-10 20 18z' fill='%23bbb'/%3E%3C/svg%3E";
 
 const MenuMotion = createPresenceComponent({
   enter: {
@@ -274,6 +290,8 @@ function App() {
   const busy = !!s.busy;
   const galleryCapacity = gallerySize.columns * gallerySize.rows;
   const resizingGallery = galleryCapacity !== (s.library_page_size ?? 24);
+  const historyGroups = (s.history_groups ?? []) as HistoryGroup[];
+  const historyPhotoCount = historyGroups.reduce((count, group) => count + group.photos.length, 0);
   const panel = s.panel || "";
   const visiblePanel = (page === 0 || (page === 1 && panel === "来源")) ? panel : "";
   if (visiblePanel && visiblePanel !== lastPanel) setLastPanel(visiblePanel);
@@ -368,20 +386,35 @@ function App() {
       }
     />
   );
-  const spin = (key: string, min: number, max: number, step = 1) => (
-    <SpinButton
-      aria-label={key}
-      disabled={busy}
-      min={min}
-      max={max}
-      step={step}
-      value={s[key]}
-      onChange={(_, d) =>
-        send("change_" + key, d.value ?? Number(d.displayValue))
-      }
-    />
-  );
-  const photo = (p: Photo, j: number, library = false) => (
+  const spin = (key: string, min: number, max: number, step = 1) => {
+    const stepButton = (direction: number) => ({
+      // A preview can disable the button before mouseup reaches Fluent's repeat handler.
+      onMouseDownCapture: (event: React.MouseEvent<HTMLButtonElement>) => event.stopPropagation(),
+      onClick: () => {
+        const value = Math.min(max, Math.max(min, s[key] + direction * step));
+        if (value !== s[key]) send("change_" + key, value);
+      },
+    });
+    return (
+      <SpinButton
+        aria-label={key}
+        disabled={busy}
+        min={min}
+        max={max}
+        step={step}
+        value={s[key]}
+        incrementButton={stepButton(1)}
+        decrementButton={stepButton(-1)}
+        onChange={(_, d) =>
+          send("change_" + key, d.value ?? Number(d.displayValue))
+        }
+      />
+    );
+  };
+  const photo = (p: Photo, j: number, view: PhotoView = "preview") => {
+    const inGrid = view !== "preview";
+    const history = view === "history";
+    return (
     <Menu key={j} openOnContext surfaceMotion={{
       children: (_, { children, ...motion }) => <MenuMotion {...motion}>{children}</MenuMotion>,
     }}>
@@ -389,9 +422,9 @@ function App() {
         <button
           title={p.name}
           aria-label={p.name + (p.excluded_by_folder ? "，来源已禁用" : p.excluded ? "，已排除" : "")}
-          className={library ? "photo" : "tile"}
+          className={inGrid ? "photo" : "tile"}
           style={
-            library
+            inGrid
               ? {}
               : {
                   left: p.left * 100 + "%",
@@ -401,18 +434,18 @@ function App() {
                 }
           }
           onClick={() =>
-            library && !busy && !p.excluded_by_folder && send("toggle_photo", j)
+            view === "library" && !busy && !p.excluded_by_folder && send("toggle_photo", j)
           }
         >
-          {library && (
+          {inGrid && (
             <>
               <img
                 style={{
-                  opacity: p.excluded || p.excluded_by_folder ? 0.4 : 1,
+                  opacity: view === "library" && (p.excluded || p.excluded_by_folder) ? 0.4 : 1,
                 }}
-                src={p.thumbnail}
+                src={p.thumbnail || placeholderThumbnail}
               />
-              {(p.excluded || p.excluded_by_folder) && (
+              {view === "library" && (p.excluded || p.excluded_by_folder) && (
                 <Badge className="excluded" color="important" icon={<EyeOffRegular />}>
                   {p.excluded_by_folder ? "来源已禁用" : "已排除"}
                 </Badge>
@@ -428,20 +461,23 @@ function App() {
             <MenuGroupHeader className="filename" title={p.name}>{p.name}</MenuGroupHeader>
             <MenuDivider />
             <MenuItem icon={<CopyRegular />}
-              onClick={() => send(library ? "copy_library_photo" : "copy_preview_photo", j)}>
+              onClick={() => send(
+                history ? "copy_history_photo" : view === "library" ? "copy_library_photo" : "copy_preview_photo",
+                j,
+              )}>
               复制图片
             </MenuItem>
             <MenuItem icon={<FolderOpenRegular />}
               onClick={() =>
-                send(library ? "reveal_library_photo" : "reveal_preview_photo", j)
+                send(history ? "reveal_history_photo" : view === "library" ? "reveal_library_photo" : "reveal_preview_photo", j)
               }
             >
               打开文件位置
             </MenuItem>
             <MenuItem icon={p.excluded ? <EyeRegular /> : <EyeOffRegular />}
-              disabled={busy || p.excluded_by_folder}
+              disabled={history || busy || p.excluded_by_folder}
               onClick={() =>
-                send(library ? "toggle_photo" : "toggle_preview_photo", j)
+                send(view === "library" ? "toggle_photo" : "toggle_preview_photo", j)
               }
             >
               {p.excluded ? "取消排除" : "排除图片"}
@@ -450,7 +486,8 @@ function App() {
         </MenuList>
       </MenuPopover>
     </Menu>
-  );
+    );
+  };
   const dir = (key: string, label: string) => (
     <div className="row">
       <div className="grow">
@@ -473,7 +510,30 @@ function App() {
   );
   const open = (name: string) =>
     send("view", null, { panel: name === panel ? "" : name });
-  const tools = (
+  const search = (key: string, action: string) => {
+    const query = s[key] || "";
+    const submit = () => send(action, 0, { [key]: query });
+    return (
+      <>
+        <SearchBox
+          aria-label="搜索文件名"
+          placeholder="搜索文件名"
+          value={query}
+          onChange={(_, d) => edit(key, d.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) submit();
+          }}
+        />
+        <Button onClick={submit}>搜索</Button>
+      </>
+    );
+  };
+  const tools = page === 4 ? (
+    <Toolbar aria-label="历史搜索">
+      <span className="grow" />
+      {search("history_query", "history_page")}
+    </Toolbar>
+  ) : (
     <Toolbar aria-label="拼贴工具">
       <ToolbarButton
         icon={<FolderOpenRegular />}
@@ -523,24 +583,7 @@ function App() {
             刷新
           </ToolbarButton>
           <span className="grow" />
-          <SearchBox
-            placeholder="搜索文件名"
-            value={s.library_query || ""}
-            onChange={(_, d) => edit("library_query", d.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter")
-                send("change_page", 0, {
-                  library_query: s.library_query || "",
-                });
-            }}
-          />
-          <Button
-            onClick={() =>
-              send("change_page", 0, { library_query: s.library_query || "" })
-            }
-          >
-            搜索
-          </Button>
+          {search("library_query", "change_page")}
           {select(
             "library_exclusion_filter",
             ["全部图片", "仅显示已排除", "仅显示未排除"],
@@ -550,6 +593,7 @@ function App() {
       )}
     </Toolbar>
   );
+  let historyIndex = 0;
   return (
     <div className="shell">
       <header className="top">
@@ -557,13 +601,14 @@ function App() {
           selectedValue={page}
           onTabSelect={(_, d) => send("open_page", d.value)}
         >
-          {["画布", "图库", "设置", "关于"].map((x, j) => (
+          {["画布", "图库", "历史", "设置", "关于"].map((x, j) => (
             <Tab
               key={j}
-              value={j}
+              value={[0, 1, 4, 2, 3][j]}
               icon={
                 [
                   <GridRegular />,
+                  <ImageMultipleRegular />,
                   <ImageMultipleRegular />,
                   <SettingsRegular />,
                   <InfoRegular />,
@@ -571,12 +616,12 @@ function App() {
               }
             >
               {x}
-              {j === 3 && s.update_available ? " •" : ""}
+              {j === 4 && s.update_available ? " •" : ""}
             </Tab>
           ))}
         </TabList>
       </header>
-      {page < 2 && tools}
+      {(page < 2 || page === 4) && tools}
       <main>
         {page === 0 && (
           <section className="canvas">
@@ -625,7 +670,7 @@ function App() {
                 gridTemplateColumns: `repeat(${gallerySize.columns}, minmax(0, 1fr))`,
                 gridTemplateRows: `repeat(${gallerySize.rows}, minmax(0, 1fr))`,
               }}>
-              {s.photos?.slice(0, galleryCapacity).map((p: Photo, j: number) => photo(p, j, true))}
+              {s.photos?.slice(0, galleryCapacity).map((p: Photo, j: number) => photo(p, j, "library"))}
             </div>
             <header className="pager">
               <span className="grow" title={s.library_summary + "　" + s.library_range}>
@@ -643,6 +688,73 @@ function App() {
           </section>
         )}
 
+        {page === 4 && (
+          <section className="library history">
+            <div className="history-list">
+              {historyGroups.map((group, groupIndex) => {
+                const start = historyIndex;
+                historyIndex += group.photos.length;
+                return (
+                  <section className="history-batch" key={`${group.generated_at}-${start}`}>
+                    <header>
+                      <Menu openOnContext surfaceMotion={{
+                        children: (_, { children, ...motion }) => <MenuMotion {...motion}>{children}</MenuMotion>,
+                      }}>
+                        <MenuTrigger disableButtonEnhancement>
+                          <Button appearance="subtle" size="small" title="右键打开拼贴菜单">
+                            <Body1Strong>
+                              {new Date(group.generated_at * 1000).toLocaleString("zh-CN", { hour12: false })}
+                            </Body1Strong>
+                          </Button>
+                        </MenuTrigger>
+                        <MenuPopover>
+                          <MenuList>
+                            <MenuItem icon={<ArrowShuffleRegular />} disabled={busy}
+                              onClick={() => send("replay_history", groupIndex)}>
+                              重新拼贴
+                            </MenuItem>
+                          </MenuList>
+                        </MenuPopover>
+                      </Menu>
+                      <Caption1>{historySourceLabels[group.source]}</Caption1>
+                      <Caption1>
+                        {s.history_filtered
+                          ? `匹配 ${group.photos.length} / ${group.count} 张`
+                          : `${group.count} 张图片`}
+                      </Caption1>
+                    </header>
+                    <div className="history-grid">
+                      {group.photos.map((p, j) => photo(p, start + j, "history"))}
+                    </div>
+                  </section>
+                );
+              })}
+              {!busy && !historyGroups.length && (
+                <div className="empty">
+                  <ImageMultipleRegular fontSize={52} />
+                  <Title3>{s.history_filtered ? "未找到匹配的历史图片" : "暂无图片使用历史"}</Title3>
+                </div>
+              )}
+            </div>
+            <header className="pager">
+              <span className="grow">
+                {s.history_filtered
+                  ? `本页匹配 ${historyPhotoCount} 张`
+                  : historyPhotoCount > 0
+                  ? `本页 ${historyPhotoCount} 张 · 按完整批次分页`
+                  : "按完整批次分页，每页约 24 张"}
+              </span>
+              {button("上一页", "history_page", !(s.history_page > 0), (s.history_page || 0) - 1)}
+              {(s.history_page || 0) + 1} / {s.history_pages || 1}
+              {button(
+                "下一页",
+                "history_page",
+                !(s.history_page + 1 < s.history_pages),
+                (s.history_page || 0) + 1,
+              )}
+            </header>
+          </section>
+        )}
         {page < 2 && renderedPanel && (
           <SidePanel
             sources={renderedPanel === "来源"}

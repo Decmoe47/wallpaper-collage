@@ -13,6 +13,100 @@ use std::{
 const MAX_SOURCE_PIXELS: u64 = 40_000_000;
 pub const PAGE_SIZE: usize = 24;
 pub const METADATA_FILENAME: &str = "metadata-v1.json";
+pub const HISTORY_FILENAME: &str = "history-v1.json";
+const HISTORY_LIMIT: usize = 1000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationSource {
+    #[default]
+    Unknown,
+    Manual,
+    Scheduled,
+    PreviewUpdate,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HistoryBatch {
+    pub generated_at: u64,
+    #[serde(default)]
+    pub source: GenerationSource,
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct History {
+    pub batches: VecDeque<HistoryBatch>,
+}
+
+impl History {
+    pub fn open(directory: &Path) -> Self {
+        read_json(&directory.join(HISTORY_FILENAME)).unwrap_or_default()
+    }
+
+    pub fn record(&mut self, generated_at: u64, source: GenerationSource, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.batches.push_back(HistoryBatch {
+            generated_at,
+            source,
+            paths,
+        });
+        while self
+            .batches
+            .iter()
+            .map(|batch| batch.paths.len())
+            .sum::<usize>()
+            > HISTORY_LIMIT
+        {
+            self.batches.pop_front();
+        }
+    }
+
+    pub fn pages(&self, page_size: usize, query: &str) -> Vec<Vec<HistoryBatch>> {
+        let page_size = page_size.max(1);
+        let mut pages = Vec::new();
+        let mut current = Vec::new();
+        let mut count = 0;
+        for batch in self
+            .batches
+            .iter()
+            .rev()
+            .filter(|batch| batch.paths.iter().any(|path| matches_filename(path, query)))
+        {
+            let size = batch.paths.len();
+            if !current.is_empty() && count + size > page_size {
+                pages.push(std::mem::take(&mut current));
+                count = 0;
+            }
+            current.push(batch.clone());
+            count += size;
+            if count >= page_size {
+                pages.push(std::mem::take(&mut current));
+                count = 0;
+            }
+        }
+        if !current.is_empty() {
+            pages.push(current);
+        }
+        pages
+    }
+
+    pub fn save(&self, directory: &Path) -> io::Result<()> {
+        write_json(&directory.join(HISTORY_FILENAME), self)
+    }
+}
+
+pub fn matches_filename(path: &Path, query: &str) -> bool {
+    query.is_empty()
+        || path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+            .contains(query)
+}
 
 #[derive(Clone)]
 pub struct Asset {
@@ -22,6 +116,15 @@ pub struct Asset {
 }
 
 impl Asset {
+    pub fn from_path(path: PathBuf) -> image::ImageResult<Self> {
+        let info = path.metadata()?;
+        Ok(Self {
+            dimensions: dimensions(&path)?,
+            path,
+            fingerprint: fingerprint(&info),
+        })
+    }
+
     pub fn aspect(&self) -> f64 {
         f64::from(self.dimensions[0]) / f64::from(self.dimensions[1])
     }
@@ -305,6 +408,11 @@ struct Thumbnail {
 }
 
 impl Thumbnails {
+    #[cfg(test)]
+    pub fn cached_len(&self) -> usize {
+        self.images.len()
+    }
+
     pub fn clear(&mut self) {
         self.images.clear();
         self.images.shrink_to_fit();
@@ -363,6 +471,10 @@ impl Thumbnails {
         }
         Ok(pixels)
     }
+
+    pub fn get_path(&mut self, path: &Path, edge: u32) -> image::ImageResult<Rc<RgbaImage>> {
+        self.get(&Asset::from_path(path.to_owned())?, edge)
+    }
 }
 
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
@@ -382,4 +494,95 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     file.flush()?;
     drop(file);
     fs::rename(temp, path)
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn history_evicts_whole_oldest_batches_and_round_trips_paths() {
+        let mut history = History::default();
+        for index in 0..42 {
+            history.record(
+                index,
+                GenerationSource::Manual,
+                vec![PathBuf::from(format!("{index}.jpg")); 24],
+            );
+        }
+        assert_eq!(history.batches.len(), 41);
+        assert_eq!(history.batches.front().unwrap().generated_at, 1);
+        assert_eq!(history.batches.back().unwrap().generated_at, 41);
+        assert!(history.batches.iter().all(|batch| batch.paths.len() == 24));
+        assert!(
+            history
+                .batches
+                .iter()
+                .map(|batch| batch.paths.len())
+                .sum::<usize>()
+                <= HISTORY_LIMIT
+        );
+
+        let root = std::env::temp_dir().join(format!("wallpaper-history-{}", std::process::id()));
+        history.save(&root).unwrap();
+        let loaded = History::open(&root);
+        assert_eq!(loaded.batches.len(), history.batches.len());
+        assert_eq!(
+            loaded.batches.back().unwrap().source,
+            GenerationSource::Manual
+        );
+        assert_eq!(
+            loaded.batches.back().unwrap().paths[0],
+            PathBuf::from("41.jpg")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn history_keeps_repeated_paths_and_paginates_whole_batches_newest_first() {
+        let repeated = PathBuf::from("same.jpg");
+        let mut history = History::default();
+        history.record(
+            1,
+            GenerationSource::Unknown,
+            vec![repeated.clone(), repeated.clone()],
+        );
+        assert_eq!(history.batches.back().unwrap().paths.len(), 2);
+
+        let mut history = History::default();
+        for (generated_at, count) in [(1, 20), (2, 10), (3, 16), (4, 5)] {
+            history.record(
+                generated_at,
+                GenerationSource::Scheduled,
+                (0..count)
+                    .map(|index| PathBuf::from(format!("{generated_at}-{index}.jpg")))
+                    .collect(),
+            );
+        }
+        let pages = history.pages(PAGE_SIZE, "");
+        let sizes: Vec<_> = pages
+            .iter()
+            .map(|page| page.iter().map(|batch| batch.paths.len()).sum::<usize>())
+            .collect();
+        assert_eq!(sizes, vec![21, 10, 20]);
+        let timestamps: Vec<_> = pages
+            .iter()
+            .map(|page| {
+                page.iter()
+                    .map(|batch| batch.generated_at)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(timestamps, vec![vec![4, 3], vec![2], vec![1]]);
+    }
+
+    #[test]
+    fn legacy_history_without_a_source_loads_as_unknown() {
+        let history: History =
+            serde_json::from_str(r#"{"batches":[{"generated_at":1,"paths":["old.jpg"]}]}"#)
+                .unwrap();
+        let batch = &history.batches[0];
+        assert_eq!(batch.source, GenerationSource::Unknown);
+        assert_eq!(batch.paths, [PathBuf::from("old.jpg")]);
+    }
 }
