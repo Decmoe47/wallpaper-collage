@@ -1,5 +1,5 @@
 use crate::{
-    catalog::{self, Catalog, PAGE_SIZE, Thumbnails},
+    catalog::{self, Asset, Catalog, GenerationSource, PAGE_SIZE, Thumbnails},
     current_output::{self, CurrentOutput},
     platform,
     render::{self, Composition, Format, Options, PreviewTile},
@@ -96,10 +96,19 @@ pub enum Task {
         browse: Option<Browse>,
     },
     Browse(Browse),
+    History {
+        page: usize,
+        query: String,
+    },
     Generate {
         settings: Settings,
         seed: u64,
         browse: Option<Browse>,
+        source: GenerationSource,
+    },
+    ReplayHistory {
+        paths: Vec<PathBuf>,
+        seed: u64,
     },
     Store(Settings),
     SavePreferences(Settings),
@@ -169,6 +178,12 @@ pub enum Event {
         ready: usize,
         skipped: usize,
     },
+    History {
+        batches: Vec<HistoryPageBatch>,
+        page: usize,
+        pages: usize,
+        filtered: bool,
+    },
     Preview {
         image: Option<RgbImage>,
         tiles: Vec<PreviewTile>,
@@ -192,6 +207,13 @@ pub struct Photo {
     pub excluded: bool,
     pub excluded_by_folder: bool,
     pub pixels: Option<RgbaImage>,
+}
+
+pub struct HistoryPageBatch {
+    pub generated_at: u64,
+    pub source: GenerationSource,
+    pub paths: Vec<PathBuf>,
+    pub photos: Vec<Photo>,
 }
 
 pub fn start(
@@ -325,6 +347,7 @@ impl OutputJob {
 
 struct Worker {
     catalog: Catalog,
+    history: catalog::History,
     cache: Thumbnails,
     disabled_paths: Vec<PathBuf>,
     unreadable: HashSet<PathBuf>,
@@ -344,6 +367,7 @@ impl Worker {
     ) -> Self {
         Self {
             catalog: Catalog::open(&data),
+            history: catalog::History::open(&data),
             cache: Thumbnails::new(),
             disabled_paths: Vec::new(),
             unreadable: HashSet::new(),
@@ -398,20 +422,97 @@ impl Worker {
                 }
                 events.send(library).is_ok() && events.send(Event::Finished("就绪".into())).is_ok()
             }
+            Task::History { page, query } => {
+                let query = query.trim().to_lowercase();
+                let pages = self.history.pages(PAGE_SIZE, &query);
+                let pages_count = pages.len();
+                let page = page.min(pages_count.saturating_sub(1));
+                let batches = pages
+                    .into_iter()
+                    .nth(page)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|batch| {
+                        let photos = batch
+                            .paths
+                            .iter()
+                            .filter(|path| catalog::matches_filename(path, &query))
+                            .map(|path| {
+                                let name = path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned();
+                                let pixels = self
+                                    .cache
+                                    .get_path(path, 225)
+                                    .ok()
+                                    .map(|pixels| (*pixels).clone());
+                                Photo {
+                                    path: path.clone(),
+                                    name,
+                                    excluded: false,
+                                    excluded_by_folder: false,
+                                    pixels,
+                                }
+                            })
+                            .collect();
+                        HistoryPageBatch {
+                            generated_at: batch.generated_at,
+                            source: batch.source,
+                            paths: batch.paths,
+                            photos,
+                        }
+                    })
+                    .collect();
+                events
+                    .send(Event::History {
+                        batches,
+                        page,
+                        pages: pages_count,
+                        filtered: !query.is_empty(),
+                    })
+                    .is_ok()
+                    && events.send(Event::Finished("就绪".into())).is_ok()
+            }
             Task::Generate {
                 settings,
                 seed,
                 browse,
+                source,
             } => {
                 self.update_settings(settings);
                 let settings_write = self.save_settings();
                 let mut preview = self.preview(seed);
+                let history_write = if matches!(&preview, Event::Preview { image: Some(_), .. }) {
+                    self.record_history(source)
+                } else {
+                    Ok(())
+                };
                 if let Event::Preview { status, .. } = &mut preview {
+                    append_write_error(status, "历史记录", history_write);
                     append_write_error(status, "设置", settings_write);
                 }
                 let output = self.prepare_output(None, events);
                 let sent = events.send(self.library(browse.as_ref())).is_ok()
                     && events.send(preview).is_ok();
+                self.output.submit(output);
+                sent
+            }
+            Task::ReplayHistory { paths, seed } => {
+                let mut preview = match self.replay_history(paths, seed) {
+                    Ok(preview) => preview,
+                    Err(status) => return events.send(Event::Finished(status)).is_ok(),
+                };
+                if let Event::Preview { status, .. } = &mut preview {
+                    append_write_error(
+                        status,
+                        "历史记录",
+                        self.record_history(GenerationSource::Manual),
+                    );
+                }
+                let output = self.prepare_output(None, events);
+                let sent = events.send(preview).is_ok();
                 self.output.submit(output);
                 sent
             }
@@ -449,12 +550,9 @@ impl Worker {
                 self.cache.clear();
                 true
             }
-            Task::Redraw => {
-                events.send(self.library(None)).is_ok()
-                    && events
-                        .send(self.render_preview("预览已恢复".into()))
-                        .is_ok()
-            }
+            Task::Redraw => events
+                .send(self.render_preview("预览已恢复".into()))
+                .is_ok(),
             Task::Scheduled {
                 settings,
                 seed,
@@ -467,6 +565,12 @@ impl Worker {
                 self.update_settings(settings);
                 let _ = events.send(Event::Progress("正在定时生成壁纸…".into()));
                 let (mut status, rendered) = self.scheduled(seed);
+                let history_write = if rendered.is_some() {
+                    self.record_history(GenerationSource::Scheduled)
+                } else {
+                    Ok(())
+                };
+                append_write_error(&mut status, "历史记录", history_write);
                 append_write_error(&mut status, "图片索引", index_write);
                 let output =
                     rendered.and_then(|rendered| self.prepare_output(Some(rendered), events));
@@ -527,6 +631,22 @@ impl Worker {
             .filter_map(|folder| folder.canonicalize().ok())
             .collect();
         self.settings = settings;
+    }
+
+    fn record_history(&mut self, source: GenerationSource) -> io::Result<()> {
+        let Some(composition) = &self.composition else {
+            return Ok(());
+        };
+        let paths: Vec<_> = composition.source_paths().map(Path::to_owned).collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let generated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.history.record(generated_at, source, paths);
+        self.history.save(&self.data)
     }
 
     fn excluded_by_folder(disabled_paths: &[PathBuf], path: &Path) -> bool {
@@ -638,20 +758,15 @@ impl Worker {
                         browse.exclusion.matches(
                             individually_excluded.contains(&asset.path)
                                 || excluded_by_folder(&asset.path),
-                        ) && (query.is_empty()
-                            || asset
-                                .path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_lowercase()
-                                .contains(&query))
+                        ) && catalog::matches_filename(&asset.path, &query)
                     })
                     .collect()
             })
             .unwrap_or_default();
         let matched = matching.len();
-        let page_size = browse.and_then(|browse| browse.page_size).unwrap_or(PAGE_SIZE);
+        let page_size = browse
+            .and_then(|browse| browse.page_size)
+            .unwrap_or(PAGE_SIZE);
         let pages = matched.div_ceil(page_size);
         let page = browse.map_or(0, |browse| browse.page.min(pages.saturating_sub(1)));
         let photos = matching
@@ -750,6 +865,43 @@ impl Worker {
             portraits,
             status,
         }
+    }
+
+    fn replay_history(&mut self, paths: Vec<PathBuf>, seed: u64) -> Result<Event, String> {
+        let assets = paths
+            .into_iter()
+            .map(|path| {
+                Asset::from_path(path.clone()).map_err(|error| {
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy();
+                    format!("无法重新拼贴：无法读取 {name} · {error}")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let assets: Vec<_> = assets.iter().collect();
+        let options = Options {
+            minimum_count: assets.len(),
+            maximum_count: assets.len(),
+            ..self.settings.options
+        };
+        let composition = Composition::create(&assets, options, seed)
+            .filter(|composition| composition.counts().0 == assets.len())
+            .ok_or_else(|| "无法用整组图片拼贴，请调整画布尺寸或间距".to_owned())?;
+        let image = composition
+            .render(Some(&mut self.cache), Some(&self.stop))
+            .map_err(|error| error.message)?;
+        let (count, portraits) = composition.counts();
+        let tiles = composition.preview_tiles();
+        self.composition = Some(Arc::new(composition));
+        Ok(Event::Preview {
+            image: Some(image),
+            tiles,
+            count,
+            portraits,
+            status: "已重新拼贴历史图片".into(),
+        })
     }
 
     fn render_preview(&mut self, mut status: String) -> Event {
@@ -892,8 +1044,20 @@ fn append_write_error(status: &mut String, label: &str, result: io::Result<()>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::History;
     use image::{ImageEncoder, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn test_directory(prefix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "wallpaper-{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
 
     #[test]
     fn preference_saves_are_ordered_and_do_not_refresh_the_library() {
@@ -998,6 +1162,7 @@ mod tests {
                 settings,
                 seed: 2,
                 browse: None,
+                source: GenerationSource::Manual,
             },
             &events,
         );
@@ -1334,6 +1499,7 @@ mod tests {
                 settings: settings.clone(),
                 seed: 42,
                 browse: Some(Browse::default()),
+                source: GenerationSource::PreviewUpdate,
             })
             .unwrap();
         let photos = library(1, 3);
@@ -1405,6 +1571,7 @@ mod tests {
                     exclusion: ExclusionFilter::Excluded,
                     ..Browse::default()
                 }),
+                source: GenerationSource::PreviewUpdate,
             })
             .unwrap();
         let photos = library(2, 1);
@@ -1412,6 +1579,322 @@ mod tests {
         assert!(!photos[0].excluded_by_folder);
         assert!(matches!(receive(), Event::Preview { image: Some(_), .. }));
         drop(tasks);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn manual_generation_records_history_for_every_image_use() {
+        let directory = test_directory("manual-history");
+        let sources = directory.join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let original = sources.join("original.bmp");
+        RgbImage::from_pixel(160, 120, Rgb([40, 120, 180]))
+            .save(&original)
+            .unwrap();
+        let data = directory.join("data");
+        let settings = Settings {
+            sources: vec![sources],
+            options: Options {
+                width: 480,
+                height: 270,
+                minimum_count: 1,
+                maximum_count: 1,
+                ..Options::default()
+            },
+            ..Settings::default()
+        };
+        let (events, results) = channel();
+        let mut worker = Worker::new(
+            data.clone(),
+            settings.clone(),
+            Arc::new(AtomicBool::new(false)),
+            events.clone(),
+        );
+
+        assert!(worker.run(
+            Task::Scan {
+                settings: settings.clone(),
+                seed: 1,
+                browse: None,
+            },
+            &events,
+        ));
+        let mut previewed = false;
+        while let Ok(event) = results.try_recv() {
+            previewed |= matches!(event, Event::Preview { image: Some(_), .. });
+        }
+        assert!(previewed);
+        assert!(History::open(&data).batches.is_empty());
+
+        for seed in [2, 3] {
+            assert!(worker.run(
+                Task::Generate {
+                    settings: settings.clone(),
+                    seed,
+                    browse: None,
+                    source: GenerationSource::Manual,
+                },
+                &events,
+            ));
+            let mut previewed = false;
+            while let Ok(event) = results.try_recv() {
+                previewed |= matches!(event, Event::Preview { image: Some(_), .. });
+            }
+            assert!(previewed);
+        }
+
+        let canonical = original.canonicalize().unwrap();
+        let history = History::open(&data);
+        assert_eq!(history.batches.len(), 2);
+        for batch in &history.batches {
+            assert_eq!(batch.source, GenerationSource::Manual);
+            assert_eq!(batch.paths, vec![canonical.clone()]);
+            assert!(batch.generated_at > 0);
+        }
+        assert!(!data.join("original.bmp").exists());
+        assert_eq!(
+            fs::read_dir(&data)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| matches!(
+                    ext.to_str(),
+                    Some("bmp" | "jpg" | "png" | "webp")
+                )))
+                .count(),
+            0
+        );
+        drop(worker);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn background_generation_records_history_without_caching_thumbnails() {
+        let directory = test_directory("background-history");
+        let sources = directory.join("sources");
+        let output = directory.join("output");
+        fs::create_dir_all(&sources).unwrap();
+        fs::create_dir_all(&output).unwrap();
+        let original = sources.join("original.bmp");
+        RgbImage::from_pixel(160, 120, Rgb([190, 110, 50]))
+            .save(&original)
+            .unwrap();
+        let data = directory.join("data");
+        let settings = Settings {
+            sources: vec![sources],
+            schedule: Schedule {
+                enabled: true,
+                apply: false,
+                directory: Some(output.clone()),
+                ..Schedule::default()
+            },
+            options: Options {
+                width: 480,
+                height: 270,
+                minimum_count: 1,
+                maximum_count: 1,
+                ..Options::default()
+            },
+            ..Settings::default()
+        };
+        let (events, results) = channel();
+        let mut worker = Worker::new(
+            data.clone(),
+            settings.clone(),
+            Arc::new(AtomicBool::new(false)),
+            events.clone(),
+        );
+
+        assert!(worker.run(
+            Task::Scheduled {
+                settings,
+                seed: 9,
+                preview: false,
+                browse: None,
+            },
+            &events,
+        ));
+        let mut status = None;
+        while let Ok(event) = results.try_recv() {
+            if let Event::Scheduled(value) = event {
+                status = Some(value);
+            }
+        }
+        assert_eq!(status.as_deref(), Some("已自动保存"));
+        assert_eq!(worker.cache.cached_len(), 0);
+        let history = History::open(&data);
+        assert_eq!(history.batches.len(), 1);
+        assert_eq!(history.batches[0].source, GenerationSource::Scheduled);
+        assert_eq!(
+            history.batches[0].paths,
+            vec![original.canonicalize().unwrap()]
+        );
+        assert_eq!(fs::read_dir(output).unwrap().count(), 1);
+        drop(worker);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn history_page_keeps_missing_originals_and_release_clears_shared_cache() {
+        let directory = test_directory("history-page");
+        fs::create_dir_all(&directory).unwrap();
+        let original = directory.join("original.bmp");
+        RgbImage::from_pixel(160, 120, Rgb([30, 150, 100]))
+            .save(&original)
+            .unwrap();
+        let missing = directory.join("missing.bmp");
+        let (events, results) = channel();
+        let mut worker = Worker::new(
+            directory.join("data"),
+            Settings::default(),
+            Arc::new(AtomicBool::new(false)),
+            events.clone(),
+        );
+        worker.history.record(
+            10,
+            GenerationSource::Manual,
+            vec![original.clone(), missing.clone()],
+        );
+        worker
+            .history
+            .record(20, GenerationSource::Scheduled, vec![original.clone()]);
+
+        assert!(worker.run(
+            Task::History {
+                page: 0,
+                query: String::new()
+            },
+            &events
+        ));
+        let event = results.try_recv().unwrap();
+        let Event::History {
+            batches,
+            page,
+            pages,
+            filtered,
+        } = event
+        else {
+            panic!("expected history page");
+        };
+        assert_eq!((page, pages), (0, 1));
+        assert!(!filtered);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].generated_at, 20);
+        assert_eq!(batches[0].source, GenerationSource::Scheduled);
+        assert!(batches[0].photos[0].pixels.is_some());
+        assert_eq!(batches[1].generated_at, 10);
+        assert!(batches[1].photos[0].pixels.is_some());
+        assert!(batches[1].photos[1].pixels.is_none());
+        assert_eq!(batches[1].photos[1].path, missing);
+        assert_eq!(worker.cache.cached_len(), 1);
+        assert!(matches!(results.try_recv().unwrap(), Event::Finished(status) if status == "就绪"));
+
+        assert!(worker.run(
+            Task::History {
+                page: 6,
+                query: "  MISSing  ".into()
+            },
+            &events
+        ));
+        let Event::History {
+            batches,
+            page,
+            pages,
+            filtered,
+        } = results.try_recv().unwrap()
+        else {
+            panic!("expected filtered history");
+        };
+        assert!(filtered);
+        assert_eq!((page, pages), (0, 1));
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].paths, [original, missing.clone()]);
+        assert_eq!(batches[0].photos.len(), 1);
+        assert_eq!(batches[0].photos[0].path, missing);
+        assert!(matches!(results.try_recv().unwrap(), Event::Finished(status) if status == "就绪"));
+
+        assert!(worker.run(
+            Task::History {
+                page: 0,
+                query: "no match".into()
+            },
+            &events
+        ));
+        assert!(matches!(
+            results.try_recv().unwrap(),
+            Event::History { batches, page: 0, pages: 0, filtered: true } if batches.is_empty()
+        ));
+        assert!(matches!(results.try_recv().unwrap(), Event::Finished(status) if status == "就绪"));
+
+        assert!(worker.run(Task::Release, &events));
+        assert_eq!(worker.cache.cached_len(), 0);
+        drop(worker);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replay_uses_the_whole_batch_and_keeps_the_previous_preview_if_an_original_is_missing() {
+        let directory = test_directory("history-replay");
+        fs::create_dir_all(&directory).unwrap();
+        let first = directory.join("first.bmp");
+        let second = directory.join("second.bmp");
+        for path in [&first, &second] {
+            RgbImage::from_pixel(160, 120, Rgb([30, 150, 100]))
+                .save(path)
+                .unwrap();
+        }
+        let settings = Settings {
+            excluded: HashSet::from([first.clone()]),
+            options: Options {
+                width: 480,
+                height: 270,
+                minimum_count: 1,
+                maximum_count: 1,
+                ..Options::default()
+            },
+            ..Settings::default()
+        };
+        let data = directory.join("data");
+        let (events, results) = channel();
+        let mut worker = Worker::new(
+            data.clone(),
+            settings,
+            Arc::new(AtomicBool::new(false)),
+            events.clone(),
+        );
+        let paths = vec![first, second.clone()];
+        assert!(worker.run(
+            Task::ReplayHistory {
+                paths: paths.clone(),
+                seed: 8
+            },
+            &events
+        ));
+        let Event::Preview {
+            image: Some(_),
+            tiles,
+            count: 2,
+            ..
+        } = results.try_recv().unwrap()
+        else {
+            panic!("expected both history images on the canvas");
+        };
+        assert!(
+            paths
+                .iter()
+                .all(|path| tiles.iter().any(|tile| &tile.path == path))
+        );
+        let history = catalog::History::open(&data);
+        assert_eq!(history.batches[0].source, GenerationSource::Manual);
+        assert_eq!(history.batches[0].paths.len(), 2);
+        let previous = Arc::clone(worker.composition.as_ref().unwrap());
+        fs::remove_file(second).unwrap();
+        assert!(worker.run(Task::ReplayHistory { paths, seed: 9 }, &events));
+        assert!(
+            matches!(results.try_recv().unwrap(), Event::Finished(status) if status.contains("second.bmp"))
+        );
+        assert!(Arc::ptr_eq(&previous, worker.composition.as_ref().unwrap()));
+        assert_eq!(catalog::History::open(&data).batches.len(), 1);
+        drop(worker);
         fs::remove_dir_all(directory).unwrap();
     }
 }

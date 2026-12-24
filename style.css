@@ -473,10 +473,10 @@ summary.settingLine > svg:last-child {
 details[open] summary > svg:last-child {
   transform: rotate(180deg);
 }
-:is(article, .controls, .grid, .sourceList)::-webkit-scrollbar {
+:is(article, .controls, .grid, .sourceList, .history-list)::-webkit-scrollbar {
   width: 10px;
 }
-:is(article, .controls, .grid, .sourceList)::-webkit-scrollbar-thumb {
+:is(article, .controls, .grid, .sourceList, .history-list)::-webkit-scrollbar-thumb {
   background: var(--colorNeutralStrokeAccessible) content-box;
   border: 3px solid transparent;
   border-radius: 8px;
@@ -565,4 +565,41 @@ footer .fui-ProgressBar {
 @keyframes content-enter {
   from { opacity: 0; }
   to { opacity: 1; }
+}
+
+.history-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.history-batch {
+  flex-shrink: 0;
+}
+.history-batch > header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.history-batch > header .fui-Caption1 {
+  color: var(--colorNeutralForeground2);
+}
+.history-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  grid-auto-rows: 152px;
+  gap: 12px;
+}
+.history .photo {
+  cursor: default;
+}
+.history .photo:hover {
+  border-color: #ddd;
+}
+.history-list .empty {
+  flex: 1;
+  justify-content: center;
 }

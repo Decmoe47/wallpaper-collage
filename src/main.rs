@@ -146,6 +146,13 @@ struct LibraryImage {
     column: i32,
 }
 #[derive(serde::Serialize)]
+struct HistoryGroup {
+    generated_at: u64,
+    source: catalog::GenerationSource,
+    count: usize,
+    photos: Vec<LibraryImage>,
+}
+#[derive(serde::Serialize)]
 struct PreviewImage {
     name: String,
     excluded: bool,
@@ -300,6 +307,12 @@ impl View {
     }
     fn get_page(&self) -> i32 {
         serde_json::from_value(self.values.borrow()["page"].clone()).unwrap_or_default()
+    }
+    fn get_history_page(&self) -> i32 {
+        serde_json::from_value(self.values.borrow()["history_page"].clone()).unwrap_or_default()
+    }
+    fn get_history_query(&self) -> String {
+        serde_json::from_value(self.values.borrow()["history_query"].clone()).unwrap_or_default()
     }
     fn set_pages(&self, v: i32) {
         self.put("pages", json!(v))
@@ -535,6 +548,8 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
         update_checking: Cell::new(false),
         settings: RefCell::new(settings),
         photos: RefCell::new(Vec::new()),
+        history_batch_paths: RefCell::new(Vec::new()),
+        history_photo_paths: RefCell::new(Vec::new()),
         preview_tiles: RefCell::new(Vec::new()),
         hidden: Cell::new(starting_hidden),
         loaded: Cell::new(false),
@@ -611,6 +626,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                         if matches!(
                             key.as_str(),
                             "library_query"
+                                | "history_query"
                                 | "library_exclusion_filter"
                                 | "schedule_minutes"
                                 | "schedule_enabled"
@@ -642,14 +658,19 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                     }
                     "restore" => app.restore_window(),
                     "quit" => app.request_quit(),
-                    "copy_library_photo" | "copy_preview_photo" => {
-                        let path = if action == "copy_library_photo" {
-                            app.photos.borrow().get(n as usize).map(|p| p.path.clone())
-                        } else {
-                            app.preview_tiles
+                    "copy_library_photo" | "copy_history_photo" | "copy_preview_photo" => {
+                        let path = match action.as_str() {
+                            "copy_library_photo" => app
+                                .photos
                                 .borrow()
                                 .get(n as usize)
-                                .map(|p| p.path.clone())
+                                .map(|photo| photo.path.clone()),
+                            "copy_history_photo" => app.history_photo_path(n as usize),
+                            _ => app
+                                .preview_tiles
+                                .borrow()
+                                .get(n as usize)
+                                .map(|photo| photo.path.clone()),
                         };
                         if let Some(path) = path {
                             let handle = ui.app.clone();
@@ -700,15 +721,25 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                             app.browse(n);
                         }
                     }
+                    "history_page" => {
+                        let page = n.max(0);
+                        if ui.get_busy() {
+                            app.browse_on_finish.set(Some(page));
+                        } else {
+                            app.load_history(page as usize);
+                        }
+                    }
                     "resize_library" if ui.get_screen_page() == 1 => {
                         let size = n.clamp(1, 256) as usize;
                         if app.library_page_size.replace(size) != size {
                             let values = ui.values.borrow();
                             let displayed_size = values["library_page_size"]
                                 .as_u64()
-                                .unwrap_or(catalog::PAGE_SIZE as u64) as usize;
+                                .unwrap_or(catalog::PAGE_SIZE as u64)
+                                as usize;
                             drop(values);
-                            let page = (ui.get_page().max(0) as usize * displayed_size / size) as i32;
+                            let page =
+                                (ui.get_page().max(0) as usize * displayed_size / size) as i32;
                             if ui.get_busy() {
                                 app.browse_on_finish.set(Some(page));
                             } else {
@@ -732,9 +763,15 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                             }
                         }
                     }
+                    "reveal_history_photo" => {
+                        if let Some(path) = app.history_photo_path(n as usize) {
+                            app.reveal_path(&path);
+                        }
+                    }
+                    "replay_history" => app.replay_history(n as usize),
                     "regenerate" => {
                         app.next_seed();
-                        app.generate();
+                        app.generate(catalog::GenerationSource::Manual);
                     }
                     "change_minimum_count" => {
                         let count = n;
@@ -853,6 +890,8 @@ struct Controller {
     update_checking: Cell<bool>,
     settings: RefCell<Settings>,
     photos: RefCell<Vec<LibraryPhoto>>,
+    history_batch_paths: RefCell<Vec<Vec<PathBuf>>>,
+    history_photo_paths: RefCell<Vec<PathBuf>>,
     preview_tiles: RefCell<Vec<PreviewTile>>,
     hidden: Cell<bool>,
     loaded: Cell<bool>,
@@ -986,15 +1025,17 @@ impl Controller {
                     ready,
                     skipped,
                 }) => {
-                    self.photos.replace(
-                        photos
-                            .iter()
-                            .map(|photo| LibraryPhoto {
-                                path: photo.path.clone(),
-                                excluded_by_folder: photo.excluded_by_folder,
-                            })
-                            .collect(),
-                    );
+                    if !self.hidden.get() && ui.get_screen_page() == 1 {
+                        self.photos.replace(
+                            photos
+                                .iter()
+                                .map(|photo| LibraryPhoto {
+                                    path: photo.path.clone(),
+                                    excluded_by_folder: photo.excluded_by_folder,
+                                })
+                                .collect(),
+                        );
+                    }
                     let mut entries = Vec::new();
                     let displayed = photos.len();
                     for (index, photo) in photos.into_iter().enumerate() {
@@ -1036,6 +1077,51 @@ impl Controller {
                     };
                     ui.set_library_summary(summary.into());
                 }
+                Ok(Event::History {
+                    batches,
+                    page,
+                    pages,
+                    filtered,
+                }) => {
+                    if !self.hidden.get() && ui.get_screen_page() == 4 {
+                        let mut paths = Vec::with_capacity(batches.len());
+                        let mut photo_paths = Vec::new();
+                        let groups: Vec<_> = batches
+                            .into_iter()
+                            .map(|batch| {
+                                let count = batch.paths.len();
+                                paths.push(batch.paths);
+                                let photos: Vec<_> = batch
+                                    .photos
+                                    .into_iter()
+                                    .map(|photo| {
+                                        photo_paths.push(photo.path);
+                                        LibraryImage {
+                                            name: photo.name,
+                                            thumbnail: photo.pixels.map(encode).unwrap_or_default(),
+                                            excluded: false,
+                                            excluded_by_folder: false,
+                                            row: 0,
+                                            column: 0,
+                                        }
+                                    })
+                                    .collect();
+                                HistoryGroup {
+                                    generated_at: batch.generated_at,
+                                    source: batch.source,
+                                    count,
+                                    photos,
+                                }
+                            })
+                            .collect();
+                        self.history_batch_paths.replace(paths);
+                        self.history_photo_paths.replace(photo_paths);
+                        ui.put("history_groups", json!(groups));
+                        ui.put("history_page", json!(page));
+                        ui.put("history_pages", json!(pages));
+                        ui.put("history_filtered", json!(filtered));
+                    }
+                }
                 Ok(Event::Preview {
                     image,
                     tiles,
@@ -1043,8 +1129,15 @@ impl Controller {
                     portraits,
                     status,
                 }) => {
-                    if self.scheduled_in_progress.replace(false) || self.hidden.get() {
+                    let scheduled = self.scheduled_in_progress.replace(false);
+                    if scheduled || self.hidden.get() {
                         self.show_schedule_result(&status);
+                    }
+                    if scheduled
+                        && ui.get_screen_page() == 4
+                        && self.browse_on_finish.get().is_none()
+                    {
+                        self.browse_on_finish.set(Some(ui.get_history_page()));
                     }
                     if self.hidden.get() {
                         self.refresh_on_restore.set(true);
@@ -1130,7 +1223,7 @@ impl Controller {
                 if self.refresh_on_restore.replace(false) {
                     self.restore_preview();
                 } else if let Some(page) = browse {
-                    self.browse(page);
+                    self.load_page(page);
                 }
             }
         }
@@ -1156,21 +1249,78 @@ impl Controller {
         }
     }
 
+    fn load_page(self: &Rc<Self>, page: i32) {
+        match self.ui().get_screen_page() {
+            1 => self.browse(page),
+            4 => self.load_history(page.max(0) as usize),
+            _ => {}
+        }
+    }
+
+    fn load_history(self: &Rc<Self>, page: usize) {
+        let ui = self.ui();
+        if !self.hidden.get() && ui.get_screen_page() == 4 {
+            self.dispatch(
+                Task::History {
+                    page,
+                    query: ui.get_history_query(),
+                },
+                "正在读取历史图片…",
+            );
+        }
+    }
+
+    fn history_photo_path(&self, index: usize) -> Option<PathBuf> {
+        self.history_photo_paths.borrow().get(index).cloned()
+    }
+
+    fn replay_history(self: &Rc<Self>, index: usize) {
+        let ui = self.ui();
+        if ui.get_screen_page() != 4 || ui.get_busy() {
+            return;
+        }
+        let Some(paths) = self.history_batch_paths.borrow().get(index).cloned() else {
+            return;
+        };
+        self.loaded.set(true);
+        self.open_page(0);
+        self.dispatch(
+            Task::ReplayHistory {
+                paths,
+                seed: self.next_seed(),
+            },
+            "正在重新拼贴历史图片…",
+        );
+    }
+
     fn open_page(self: &Rc<Self>, page: i32) {
         let ui = self.ui();
-        if ui.get_screen_page() == page {
+        let previous = ui.get_screen_page();
+        if previous == page {
             return;
         }
         ui.set_screen_page(page);
+        if previous == 1 && page != 1 {
+            self.photos.borrow_mut().clear();
+            ui.set_photos(vec![]);
+        }
+        if previous == 4 && page != 4 {
+            self.history_batch_paths.borrow_mut().clear();
+            self.history_photo_paths.borrow_mut().clear();
+            ui.put("history_groups", json!([]));
+        }
         if page == 1 {
             if ui.get_busy() {
                 self.browse_on_finish.set(Some(ui.get_page()));
             } else {
                 self.browse(ui.get_page());
             }
-        } else {
-            self.photos.borrow_mut().clear();
-            ui.set_photos(vec![]);
+        } else if page == 4 {
+            if ui.get_busy() {
+                self.browse_on_finish.set(Some(ui.get_history_page()));
+            } else {
+                self.load_history(ui.get_history_page().max(0) as usize);
+            }
         }
     }
 
@@ -1520,6 +1670,7 @@ impl Controller {
             return;
         }
         self.hidden.set(true);
+        let _ = self.tasks.send(Task::Release);
         let weak = Rc::downgrade(self);
         self.release_timer.start(
             TimerMode::SingleShot,
@@ -1532,11 +1683,13 @@ impl Controller {
                     ui.set_has_preview(false);
                     ui.set_preview(String::new());
                     ui.set_photos(vec![]);
+                    ui.put("history_groups", json!([]));
                     ui.set_preview_images(vec![]);
                     controller.photos.borrow_mut().clear();
+                    controller.history_batch_paths.borrow_mut().clear();
+                    controller.history_photo_paths.borrow_mut().clear();
                     controller.preview_tiles.borrow_mut().clear();
                     controller.refresh_on_restore.set(true);
-                    let _ = controller.tasks.send(Task::Release);
                 }
             },
         );
@@ -1551,14 +1704,21 @@ impl Controller {
         self.release_timer.stop();
         let _ = ui.tray(false);
         if !self.loaded.get() || self.refresh_on_restore.get() {
-            if ui.get_screen_page() == 1 {
-                self.browse_on_finish.set(Some(ui.get_page()));
-            }
+            self.browse_on_finish.set(match ui.get_screen_page() {
+                1 => Some(ui.get_page()),
+                4 => Some(ui.get_history_page()),
+                _ => None,
+            });
             if ui.get_busy() {
                 self.refresh_on_restore.set(true);
             } else {
                 self.refresh_on_restore.set(false);
                 self.restore_preview();
+                if !ui.get_busy()
+                    && let Some(page) = self.browse_on_finish.take()
+                {
+                    self.load_page(page);
+                }
             }
         }
     }
@@ -1595,12 +1755,13 @@ impl Controller {
         );
     }
 
-    fn generate(self: &Rc<Self>) {
+    fn generate(self: &Rc<Self>, source: catalog::GenerationSource) {
         self.dispatch(
             Task::Generate {
                 settings: self.settings.borrow().clone(),
                 seed: self.seed.get(),
                 browse: self.browse_request(self.ui().get_page()),
+                source,
             },
             "正在生成预览…",
         );
@@ -1632,7 +1793,7 @@ impl Controller {
         }
         drop(settings);
         self.show_sources();
-        self.generate();
+        self.generate(catalog::GenerationSource::PreviewUpdate);
     }
 
     fn toggle_photo(self: &Rc<Self>, index: i32) {
@@ -1645,7 +1806,7 @@ impl Controller {
         };
         self.change_exclusion(photo.path.clone());
         drop(photos);
-        self.generate();
+        self.generate(catalog::GenerationSource::PreviewUpdate);
     }
 
     fn change_options(self: &Rc<Self>, change: impl FnOnce(&mut Options)) {
@@ -1654,7 +1815,7 @@ impl Controller {
         settings.options = settings.options.sanitize();
         drop(settings);
         self.show_options();
-        self.generate();
+        self.generate(catalog::GenerationSource::PreviewUpdate);
     }
 
     fn change_size(self: &Rc<Self>) {

@@ -515,6 +515,7 @@ mod tests {
                 settings: settings.clone(),
                 seed: 2,
                 browse: None,
+                source: crate::catalog::GenerationSource::PreviewUpdate,
             })
             .unwrap();
         let id = output_pending(receive());
