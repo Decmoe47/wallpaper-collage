@@ -524,6 +524,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
         catalog::read_json(&data.join("settings.json")).unwrap_or_default();
     settings.options = settings.options.sanitize();
     settings.schedule.minutes = settings.schedule.minutes.clamp(1, 1440);
+    let (hotkey, hotkey_events) = platform::Hotkey::start(settings.hotkey.clone());
 
     let ui = Rc::new(View {
         app: app_handle.clone(),
@@ -531,6 +532,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
         dirty: Default::default(),
     });
     ui.set_app_version(version::DISPLAY.into());
+    ui.put("hotkey", json!(settings.hotkey.clone()));
     #[cfg(windows)]
     if let Some(warning) = storage_warning {
         ui.set_status(warning.into());
@@ -618,7 +620,8 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
             .filter_map(|t| t.deadline.get())
             .min()
             .map(|d| d.saturating_duration_since(Instant::now()))
-            .unwrap_or(Duration::from_secs(3600));
+            .unwrap_or(Duration::from_secs(3600))
+            .min(Duration::from_millis(100));
         match rx.recv_timeout(wait) {
             Ok(Message::Action(action, value, patch)) => {
                 if let Some(fields) = patch.as_object() {
@@ -635,6 +638,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                                 | "current_output_mode_index"
                                 | "startup_enabled"
                                 | "close_behavior"
+                                | "hotkey"
                                 | "output_width"
                                 | "output_height"
                                 | "format_index"
@@ -657,6 +661,30 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                         }
                     }
                     "restore" => app.restore_window(),
+                    "hotkey_recording_started" => {
+                        if let Err(error) = hotkey.suspend() {
+                            ui.set_status(format!("无法开始录制快捷键：{error}"));
+                        }
+                    }
+                    "hotkey_recording_cancelled" => {
+                        if let Err(error) = hotkey.resume() {
+                            ui.set_status(format!("无法恢复快捷键：{error}"));
+                        }
+                    }
+                    "hotkey_changed" => {
+                        if let Some(value) = value.as_str() {
+                            match hotkey.set(value.to_owned()) {
+                                Ok(()) => {
+                                    app.settings.borrow_mut().hotkey = value.to_owned();
+                                    ui.put("hotkey", json!(value));
+                                    app.save_preferences();
+                                }
+                                Err(error) => {
+                                    ui.set_status(format!("快捷键注册失败：{error}"));
+                                }
+                            }
+                        }
+                    }
                     "quit" => app.request_quit(),
                     "copy_library_photo" | "copy_history_photo" | "copy_preview_photo" => {
                         let path = match action.as_str() {
@@ -859,6 +887,14 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             _ => {}
+        }
+        while let Ok(event) = hotkey_events.try_recv() {
+            match event {
+                platform::HotkeyEvent::Triggered => app.restore_window(),
+                platform::HotkeyEvent::RegistrationFailed(error) => {
+                    ui.set_status(format!("快捷键注册失败：{error}"));
+                }
+            }
         }
         for timer in timers {
             timer.tick()

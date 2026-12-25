@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { useState, useEffect, useLayoutEffect, useRef, ReactNode } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, ReactNode, KeyboardEvent } from "react";
 import {
   FluentProvider,
   Button,
@@ -58,6 +58,7 @@ import {
   DeleteRegular,
   EyeOffRegular,
   EyeRegular,
+  KeyboardRegular,
 } from "@fluentui/react-icons";
 import "./style.css";
 
@@ -254,7 +255,78 @@ function App() {
   const gallery = useRef<HTMLDivElement>(null);
   const requestedCapacity = useRef(24);
   const [gallerySize, setGallerySize] = useState({ columns: 6, rows: 4 });
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const recordingModifiers = useRef(new Set<string>());
+  const hotkeyInput = useRef<HTMLInputElement>(null);
   const page = s.screen_page || 0;
+  const captureHotkey = (event: {
+    key: string;
+    code?: string;
+    ctrlKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+    metaKey: boolean;
+    getModifierState?: (key: any) => boolean;
+    preventDefault: () => void;
+  }) => {
+    if (!recordingHotkey) return;
+    event.preventDefault();
+    if (event.key === "Escape" || event.code === "Escape") {
+      recordingModifiers.current.clear();
+      send("hotkey_recording_cancelled");
+      setRecordingHotkey(false);
+      return;
+    }
+    const modifier = event.key === "Control" || event.code === "ControlLeft" || event.code === "ControlRight"
+      ? "Ctrl"
+      : event.key === "Alt" || event.code === "AltLeft" || event.code === "AltRight"
+        ? "Alt"
+        : event.key === "Shift" || event.code === "ShiftLeft" || event.code === "ShiftRight"
+          ? "Shift"
+          : event.key === "Meta" || event.code === "MetaLeft" || event.code === "MetaRight"
+            ? "Win"
+            : undefined;
+    if (modifier) {
+      recordingModifiers.current.add(modifier);
+      return;
+    }
+    const key = event.code?.match(/^Key([A-Z])$/)?.[1]
+      ?? event.code?.match(/^Digit([0-9])$/)?.[1]
+      ?? (event.key.length === 1 ? event.key.toUpperCase() : event.key);
+    const isFunctionKey = /^F(?:[1-9]|1[0-2])$/.test(key);
+    if (!/^[A-Z0-9]$/.test(key) && !isFunctionKey) return;
+    const modifiers = [
+      (event.ctrlKey || event.getModifierState?.("Control")) && "Ctrl",
+      (event.altKey || event.getModifierState?.("Alt")) && "Alt",
+      (event.shiftKey || event.getModifierState?.("Shift")) && "Shift",
+      (event.metaKey || event.getModifierState?.("Meta")) && "Win",
+      ...recordingModifiers.current,
+    ].filter((value, index, values) => value && values.indexOf(value) === index);
+    if (!modifiers.length && !isFunctionKey) return;
+    send("hotkey_changed", [...modifiers, key].join("+"));
+    recordingModifiers.current.clear();
+    setRecordingHotkey(false);
+  };
+  useEffect(() => {
+    if (!recordingHotkey) return;
+    hotkeyInput.current?.focus();
+    const listener = (event: globalThis.KeyboardEvent) => captureHotkey(event);
+    const release = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Control") recordingModifiers.current.delete("Ctrl");
+      else if (event.key === "Alt") recordingModifiers.current.delete("Alt");
+      else if (event.key === "Shift") recordingModifiers.current.delete("Shift");
+      else if (event.key === "Meta") recordingModifiers.current.delete("Win");
+      else captureHotkey(event);
+    };
+    recordingModifiers.current.clear();
+    window.addEventListener("keydown", listener, true);
+    window.addEventListener("keyup", release, true);
+    return () => {
+      window.removeEventListener("keydown", listener, true);
+      window.removeEventListener("keyup", release, true);
+      recordingModifiers.current.clear();
+    };
+  }, [recordingHotkey]);
   useLayoutEffect(() => {
     if (page !== 1 || !gallery.current) return;
     let timer: number | undefined;
@@ -864,6 +936,27 @@ function App() {
                 <WindowRegular />
                 <span className="grow">关闭窗口时</span>
                 {select("close_behavior", ["退出应用", "最小化到托盘"], "close_behavior_changed")}
+              </div>
+              <div className="settingLine">
+                <KeyboardRegular />
+                <span className="grow">唤起快捷键</span>
+                <Input ref={hotkeyInput} aria-label="唤起快捷键"
+                  value={recordingHotkey ? "请按下快捷键，Esc 取消" : (s.hotkey || "Ctrl+Shift+W")}
+                  readOnly onKeyDown={captureHotkey} />
+                <Button appearance={recordingHotkey ? "primary" : "secondary"}
+                  onClick={() => {
+                    recordingModifiers.current.clear();
+                    send("hotkey_recording_started");
+                    setRecordingHotkey(true);
+                  }}
+                  onKeyDown={captureHotkey}>
+                  {recordingHotkey ? "录制中" : "重设"}
+                </Button>
+                <Button appearance="secondary" onClick={() => {
+                  recordingModifiers.current.clear();
+                  setRecordingHotkey(false);
+                  send("hotkey_changed", "Ctrl+Shift+W");
+                }}>默认</Button>
               </div>
             </section>
             <h2>壁纸与输出</h2>

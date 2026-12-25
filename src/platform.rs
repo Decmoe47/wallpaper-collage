@@ -1,4 +1,8 @@
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+    sync::mpsc::{self, Receiver, Sender},
+};
 
 #[cfg(windows)]
 fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -307,6 +311,244 @@ pub fn instance_lock(data: &Path) -> io::Result<std::fs::File> {
         .truncate(false)
         .share_mode(0)
         .open(data.join("instance.lock"))
+}
+
+pub struct Hotkey {
+    commands: Sender<HotkeyCommand>,
+}
+
+enum HotkeyCommand {
+    Set(String, Sender<Result<(), String>>),
+    Suspend(Sender<()>),
+    Resume(Sender<Result<(), String>>),
+}
+
+pub enum HotkeyEvent {
+    Triggered,
+    RegistrationFailed(String),
+}
+
+impl Hotkey {
+    pub fn start(initial: String) -> (Self, Receiver<HotkeyEvent>) {
+        let (commands, command_rx) = mpsc::channel::<HotkeyCommand>();
+        let (trigger_tx, trigger_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            #[cfg(windows)]
+            initialize_hotkey_message_queue();
+            let initial_result = register_initial(&initial);
+            let mut current = initial_result.as_ref().ok().map(|_| initial);
+            if let Err(error) = initial_result {
+                let _ = trigger_tx.send(HotkeyEvent::RegistrationFailed(format!(
+                    "启动快捷键注册失败：{error}"
+                )));
+            }
+            let mut suspended = false;
+            loop {
+                while let Ok(command) = command_rx.try_recv() {
+                    match command {
+                        HotkeyCommand::Set(value, reply) => {
+                            let previous = current.clone();
+                            #[cfg(windows)]
+                            if previous.is_some() && !suspended {
+                                unregister_hotkey();
+                            }
+                            match register_initial(&value) {
+                                Ok(()) => {
+                                    current = Some(value);
+                                    suspended = false;
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Err(error) => {
+                                    let restore_error = previous.as_deref().and_then(|old| {
+                                        register_initial(old).err()
+                                    });
+                                    current = if restore_error.is_none() {
+                                        previous
+                                    } else {
+                                        None
+                                    };
+                                    suspended = false;
+                                    let message = match restore_error {
+                                        Some(restore_error) => format!(
+                                            "{error}；恢复原快捷键也失败：{restore_error}"
+                                        ),
+                                        None => error.to_string(),
+                                    };
+                                    let _ = reply.send(Err(message));
+                                }
+                            }
+                        }
+                        HotkeyCommand::Suspend(reply) => {
+                            #[cfg(windows)]
+                            if current.is_some() && !suspended {
+                                unregister_hotkey();
+                            }
+                            suspended = true;
+                            let _ = reply.send(());
+                        }
+                        HotkeyCommand::Resume(reply) => {
+                            if suspended {
+                                let result = current
+                                    .as_deref()
+                                    .map(register_initial)
+                                    .unwrap_or(Ok(()));
+                                suspended = result.is_err();
+                                if let Err(error) = result {
+                                    let message = format!("恢复快捷键失败：{error}");
+                                    let _ = trigger_tx
+                                        .send(HotkeyEvent::RegistrationFailed(message.clone()));
+                                    let _ = reply.send(Err(message));
+                                } else {
+                                    let _ = reply.send(Ok(()));
+                                }
+                            } else {
+                                let _ = reply.send(Ok(()));
+                            }
+                        }
+                    }
+                }
+                if !suspended {
+                    #[cfg(windows)]
+                    pump_hotkey(&trigger_tx);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        });
+        (Self { commands }, trigger_rx)
+    }
+
+    pub fn set(&self, value: String) -> Result<(), String> {
+        let (reply, result) = mpsc::channel();
+        self.commands
+            .send(HotkeyCommand::Set(value, reply))
+            .map_err(|_| "快捷键线程已停止".to_owned())?;
+        result
+            .recv()
+            .map_err(|_| "快捷键线程已停止".to_owned())?
+    }
+
+    pub fn suspend(&self) -> Result<(), String> {
+        let (reply, result) = mpsc::channel();
+        self.commands
+            .send(HotkeyCommand::Suspend(reply))
+            .map_err(|_| "快捷键线程已停止".to_owned())?;
+        result
+            .recv()
+            .map_err(|_| "快捷键线程已停止".to_owned())
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        let (reply, result) = mpsc::channel();
+        self.commands
+            .send(HotkeyCommand::Resume(reply))
+            .map_err(|_| "快捷键线程已停止".to_owned())?;
+        result
+            .recv()
+            .map_err(|_| "快捷键线程已停止".to_owned())?
+    }
+}
+
+#[cfg(windows)]
+const HOTKEY_ID: i32 = 0x5743;
+
+fn register_initial(initial: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        register_hotkey(initial)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = initial;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn unregister_hotkey() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+    unsafe {
+        UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+    }
+}
+
+#[cfg(windows)]
+fn initialize_hotkey_message_queue() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+    let mut message = MSG::default();
+    unsafe {
+        PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+    }
+}
+
+#[cfg(windows)]
+fn pump_hotkey(trigger: &Sender<HotkeyEvent>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
+    let mut message = MSG::default();
+    while unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+        if message.message == WM_HOTKEY {
+            let _ = trigger.send(HotkeyEvent::Triggered);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn register_hotkey(value: &str) -> io::Result<()> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
+    let (modifiers, key) = parse_hotkey(value)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "快捷键格式无效"))?;
+    let registered = unsafe { RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, modifiers, key) };
+    if registered != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn parse_hotkey(value: &str) -> Option<(u32, u32)> {
+    let mut modifiers = 0;
+    let mut key = None;
+    for part in value
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        match part.to_ascii_uppercase().as_str() {
+            "CTRL" | "CONTROL" => modifiers |= 0x0002,
+            "ALT" => modifiers |= 0x0001,
+            "SHIFT" => modifiers |= 0x0004,
+            "WIN" | "WINDOWS" => modifiers |= 0x0008,
+            value if value.len() == 1 => key = value.bytes().next().map(u32::from),
+            value if value.starts_with('F') => {
+                let number = value[1..].parse::<u32>().ok()?;
+                if (1..=12).contains(&number) {
+                    key = Some(0x70 + number - 1);
+                }
+            }
+            _ => return None,
+        }
+    }
+    let key = key?;
+    let is_function_key = (0x70..=0x7b).contains(&key);
+    (modifiers != 0 || is_function_key).then_some((modifiers, key))
+}
+
+#[cfg(all(test, windows))]
+mod hotkey_tests {
+    use super::parse_hotkey;
+
+    #[test]
+    fn parses_default_and_custom_function_keys() {
+        assert_eq!(parse_hotkey("Ctrl+Shift+W"), Some((0x0002 | 0x0004, b'W' as u32)));
+        for number in 1..=12 {
+            assert_eq!(
+                parse_hotkey(&format!("F{number}")),
+                Some((0, 0x70 + number - 1))
+            );
+        }
+        assert_eq!(parse_hotkey("F1"), Some((0, 0x70)));
+        assert_eq!(parse_hotkey("A"), None);
+    }
 }
 
 #[cfg(windows)]

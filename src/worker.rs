@@ -33,6 +33,7 @@ pub struct Settings {
     #[serde(alias = "current_links")]
     pub current_output: CurrentOutput,
     pub close_to_tray: bool,
+    pub hotkey: String,
     pub last_update_check: Option<u64>,
 }
 
@@ -84,6 +85,7 @@ impl Default for Settings {
             schedule: Schedule::default(),
             current_output: CurrentOutput::default(),
             close_to_tray: false,
+            hotkey: "Ctrl+Shift+W".into(),
             last_update_check: None,
         }
     }
@@ -525,6 +527,7 @@ impl Worker {
                     self.settings.close_to_tray = settings.close_to_tray;
                     self.settings.schedule = settings.schedule;
                     self.settings.current_output = settings.current_output;
+                    self.settings.hotkey = settings.hotkey;
                 } else {
                     self.update_settings(settings);
                 }
@@ -1071,6 +1074,7 @@ mod tests {
             let mut settings = Settings::default();
             settings.schedule.minutes = minutes;
             settings.close_to_tray = true;
+            settings.hotkey = "Ctrl+Alt+W".into();
             tasks.send(Task::SavePreferences(settings)).unwrap();
         }
         for _ in 0..3 {
@@ -1083,6 +1087,7 @@ mod tests {
         let saved: Settings = catalog::read_json(&file).unwrap();
         assert_eq!(saved.schedule.minutes, 45);
         assert!(saved.close_to_tray);
+        assert_eq!(saved.hotkey, "Ctrl+Alt+W");
 
         // A regular file cannot serve as the settings directory.
         let (tasks, events, _) = start(file, Settings::default());
