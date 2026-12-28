@@ -5,6 +5,29 @@ use std::{
 };
 
 #[cfg(windows)]
+pub fn release_heap_cache() {
+    use windows_sys::Win32::System::{
+        Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation},
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+    };
+    let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // Rust's system allocator uses the process heap. Only discard unused blocks.
+    unsafe {
+        HeapSetInformation(
+            GetProcessHeap(),
+            HeapOptimizeResources,
+            (&raw const info).cast(),
+            size_of_val(&info),
+        );
+    }
+}
+
+#[cfg(windows)]
 fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     value.as_ref().encode_wide().chain([0]).collect()

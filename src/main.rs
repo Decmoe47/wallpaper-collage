@@ -1240,6 +1240,9 @@ impl Controller {
             let writes_pending = self.writes_pending();
             if !writes_pending {
                 self.timer.stop();
+                if self.hidden.get() {
+                    let _ = self.tasks.send(Task::Release);
+                }
             }
             ui.set_reading(false);
             ui.set_cancel_pending(false);
@@ -1706,7 +1709,6 @@ impl Controller {
             return;
         }
         self.hidden.set(true);
-        let _ = self.tasks.send(Task::Release);
         let weak = Rc::downgrade(self);
         self.release_timer.start(
             TimerMode::SingleShot,
@@ -1726,6 +1728,9 @@ impl Controller {
                     controller.history_photo_paths.borrow_mut().clear();
                     controller.preview_tiles.borrow_mut().clear();
                     controller.refresh_on_restore.set(true);
+                    if !ui.get_busy() && !controller.writes_pending() {
+                        let _ = controller.tasks.send(Task::Release);
+                    }
                 }
             },
         );

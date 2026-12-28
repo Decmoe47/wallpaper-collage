@@ -145,7 +145,7 @@ struct CachedMetadata {
 pub struct Catalog {
     pub assets: Vec<Asset>,
     pub skipped: usize,
-    metadata: BTreeMap<PathBuf, CachedMetadata>,
+    metadata: Option<BTreeMap<PathBuf, CachedMetadata>>,
     metadata_path: PathBuf,
     metadata_dirty: bool,
 }
@@ -153,13 +153,18 @@ pub struct Catalog {
 impl Catalog {
     pub fn open(directory: &Path) -> Self {
         let metadata_path = directory.join(METADATA_FILENAME);
-        let metadata = read_json(&metadata_path).unwrap_or_default();
         Self {
             assets: Vec::new(),
             skipped: 0,
-            metadata,
+            metadata: None,
             metadata_path,
             metadata_dirty: false,
+        }
+    }
+
+    pub fn release_index(&mut self) {
+        if !self.metadata_dirty {
+            self.metadata = None;
         }
     }
 
@@ -171,6 +176,9 @@ impl Catalog {
         stop: &AtomicBool,
         mut progress: impl FnMut(usize),
     ) -> io::Result<()> {
+        let metadata = self
+            .metadata
+            .get_or_insert_with(|| read_json(&self.metadata_path).unwrap_or_default());
         let mut assets = Vec::new();
         let mut skipped = 0;
         let mut seen = HashSet::new();
@@ -231,8 +239,7 @@ impl Catalog {
             }
 
             let fingerprint = fingerprint(&info);
-            let entry = match self
-                .metadata
+            let entry = match metadata
                 .get(&path)
                 .filter(|entry| entry.fingerprint == fingerprint)
             {
@@ -258,12 +265,12 @@ impl Catalog {
         check_stop(stop)?;
         self.assets = assets;
         self.skipped = skipped;
-        if next_cache != self.metadata {
-            self.metadata = next_cache;
+        if next_cache != *metadata {
+            *metadata = next_cache;
             self.metadata_dirty = true;
         }
         if self.metadata_dirty {
-            write_json(&self.metadata_path, &self.metadata)?;
+            write_json(&self.metadata_path, metadata)?;
             self.metadata_dirty = false;
         }
         Ok(())
