@@ -551,6 +551,9 @@ impl Worker {
             }
             Task::Release => {
                 self.cache.clear();
+                self.catalog.release_index();
+                #[cfg(windows)]
+                platform::release_heap_cache();
                 true
             }
             Task::Redraw => events
@@ -1726,6 +1729,12 @@ mod tests {
         }
         assert_eq!(status.as_deref(), Some("已自动保存"));
         assert_eq!(worker.cache.cached_len(), 0);
+        assert!(worker.run(Task::Release, &events));
+        assert!(worker.run(Task::Redraw, &events));
+        assert!(matches!(
+            results.try_recv().unwrap(),
+            Event::Preview { image: Some(_), .. }
+        ));
         let history = History::open(&data);
         assert_eq!(history.batches.len(), 1);
         assert_eq!(history.batches[0].source, GenerationSource::Scheduled);
