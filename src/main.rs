@@ -7,6 +7,8 @@ mod platform;
 mod render;
 mod update;
 mod version;
+#[cfg(windows)]
+mod window_placement;
 mod worker;
 
 use current_output::OutputMode;
@@ -206,6 +208,8 @@ impl Timer {
 }
 struct View {
     app: tauri::AppHandle,
+    #[cfg(windows)]
+    window_placement_path: PathBuf,
     values: RefCell<Value>,
     dirty: RefCell<std::collections::HashSet<String>>,
 }
@@ -222,12 +226,32 @@ impl View {
             w.unminimize()?;
             return w.set_focus();
         }
-        tauri::WebviewWindowBuilder::new(&self.app, "main", tauri::WebviewUrl::default())
-            .title("壁纸拼贴")
-            .inner_size(1100., 740.)
-            .min_inner_size(850., 580.)
-            .build()?;
+        let builder =
+            tauri::WebviewWindowBuilder::new(&self.app, "main", tauri::WebviewUrl::default())
+                .title("壁纸拼贴")
+                .inner_size(1100., 740.)
+                .min_inner_size(850., 580.);
+        #[cfg(windows)]
+        if let Ok(placement) =
+            catalog::read_json::<window_placement::Placement>(&self.window_placement_path)
+        {
+            let window = builder.visible(false).build()?;
+            if !placement.restore(&window) {
+                window.show()?;
+            }
+            return Ok(());
+        }
+        builder.build()?;
         Ok(())
+    }
+    fn save_window_placement(&self) {
+        #[cfg(windows)]
+        if let Some(window) = self.app.get_webview_window("main")
+            && let Some(placement) = window_placement::Placement::capture(&window)
+            && let Err(error) = catalog::write_json(&self.window_placement_path, &placement)
+        {
+            eprintln!("无法保存窗口位置和大小 · {error}");
+        }
     }
     fn tray(&self, visible: bool) -> tauri::Result<()> {
         self.app.tray_by_id("tray").unwrap().set_visible(visible)
@@ -528,6 +552,8 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
 
     let ui = Rc::new(View {
         app: app_handle.clone(),
+        #[cfg(windows)]
+        window_placement_path: data.join("window-placement.json"),
         values: RefCell::new(json!({"status":"就绪"})),
         dirty: Default::default(),
     });
@@ -1704,6 +1730,7 @@ impl Controller {
         if self.ui().tray(true).is_err() {
             return;
         }
+        self.ui().save_window_placement();
         if self.ui().window().destroy().is_err() {
             let _ = self.ui().tray(false);
             return;
@@ -1776,6 +1803,7 @@ impl Controller {
         self.quit_pending.set(true);
         self.schedule_timer.stop();
         let ui = self.ui();
+        ui.save_window_placement();
         if ui.get_reading() {
             self.stop_reading.store(true, Ordering::Relaxed);
         }
