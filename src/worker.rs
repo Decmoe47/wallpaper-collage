@@ -1839,7 +1839,10 @@ mod tests {
             worker.catalog.assets.push(Asset::from_path(path).unwrap());
         }
         let mut singles = Vec::new();
-        for _ in 0..3 {
+        for probability in [100, 0, 100] {
+            worker.settings.options.single_probability = probability;
+            worker.settings.options.minimum_count = 1;
+            worker.settings.options.maximum_count = if probability == 0 { 1 } else { 2 };
             let c = worker.random_composition(1).unwrap().unwrap();
             let path = c.source_paths().next().unwrap().to_owned();
             assert!(!singles.contains(&path));
@@ -1849,6 +1852,7 @@ mod tests {
         let next = worker.random_composition(1).unwrap().unwrap();
         assert_eq!(next.source_paths().next().unwrap(), singles[0]);
         worker.settings.options.single_probability = 0;
+        worker.settings.options.minimum_count = 2;
         for seed in 0..SINGLE_COOLDOWN {
             let c = worker.random_composition(seed as u64).unwrap().unwrap();
             assert_eq!(c.counts().0, 2);

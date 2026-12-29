@@ -55,7 +55,7 @@ const messages = {
   "拼贴张数": ["Images", "枚数"],
   "至": ["to", "～"],
   "单图概率 (%)": ["Single image (%)", "単独表示の確率 (%)"],
-  "0% 只拼贴，100% 只用匹配目标尺寸的单图。中间值找不到匹配单图时改用拼贴。": ["0% always creates a collage. 100% only uses a single image that fits. In between, a collage is used if no image fits.", "0% は常にコラージュ、100% はサイズに合う画像の単独表示のみです。中間の値で合う画像がない場合はコラージュを作成します。"],
+  "0% 按拼贴张数生成，抽到 1 张也会筛选匹配的单图。100% 只用匹配的单图。": ["0% uses the count range. A draw of 1 also requires a matching image. 100% uses only matching single images.", "0% は指定枚数に従い、1 枚の場合もサイズに合う画像を選びます。100% は単独表示のみです。"],
   "间距 (px)": ["Spacing (px)", "間隔 (px)"],
   "均衡": ["Balanced", "均等"],
   "适中": ["Moderate", "標準"],

@@ -95,8 +95,8 @@ impl Options {
         if !valid_size(self.width, self.height) {
             (self.width, self.height) = (1920, 1080);
         }
-        self.maximum_count = self.maximum_count.clamp(2, layout::MAX_IMAGES);
-        self.minimum_count = self.minimum_count.clamp(2, self.maximum_count);
+        self.maximum_count = self.maximum_count.clamp(1, layout::MAX_IMAGES);
+        self.minimum_count = self.minimum_count.clamp(1, self.maximum_count);
         self.single_probability = self.single_probability.min(100);
         self.gap = self.gap.min(32);
         self.emphasis = self.emphasis.min(100);
@@ -159,13 +159,23 @@ impl Composition {
             w: options.width,
             h: options.height,
         };
+        let count = layout::choose_count(
+            options.minimum_count,
+            options.maximum_count,
+            assets.len(),
+            seed,
+        );
         let single = if replay {
             (assets.len() == 1).then_some(0)
         } else {
             layout::choose_single(
                 &aspects,
                 canvas.aspect(),
-                options.single_probability,
+                if count == 1 && options.minimum_count == 1 {
+                    100
+                } else {
+                    options.single_probability
+                },
                 seed,
                 |i| {
                     let [w, h] = assets[i].dimensions;
@@ -179,11 +189,11 @@ impl Composition {
                 rect: canvas,
             }]
         } else {
-            if !replay && options.single_probability == 100 {
+            if !replay && (options.single_probability == 100 || options.maximum_count == 1) {
                 return Err(tr!(
-                    "没有匹配目标尺寸的单图，请添加图片或降低单图概率",
-                    "No matching single image. Add images or lower the single-image probability.",
-                    "サイズに合う画像がありません。画像を追加するか単独表示の確率を下げてください"
+                    "没有匹配目标尺寸的单图，请添加匹配图片或调整张数和单图概率",
+                    "No matching single image. Add matching images or adjust the count and probability.",
+                    "サイズに合う画像がありません。画像を追加するか枚数と単独表示の確率を調整してください"
                 ));
             }
             if assets.len() < 2 {
@@ -193,17 +203,11 @@ impl Composition {
                     "コラージュには使用可能な画像が 2 枚以上必要です"
                 ));
             }
-            let count = layout::choose_count(
-                options.minimum_count,
-                options.maximum_count,
-                assets.len(),
-                seed,
-            );
             layout::generate(
                 &aspects,
                 (options.width, options.height),
                 options.gap,
-                count,
+                count.max(2),
                 options.emphasis,
                 fill,
                 seed,
@@ -480,11 +484,11 @@ mod tests {
     fn legacy_count_and_variation_migrate_to_an_inclusive_range() {
         let options: Options =
             serde_json::from_str(r#"{"count":2,"variation":2,"gap":8,"crop":false}"#).unwrap();
-        assert_eq!((options.minimum_count, options.maximum_count), (2, 4));
+        assert_eq!((options.minimum_count, options.maximum_count), (1, 4));
         assert_eq!(options.gap, 8);
         assert!(!options.crop);
         let encoded = serde_json::to_value(options).unwrap();
-        assert_eq!(encoded["minimum_count"], 2);
+        assert_eq!(encoded["minimum_count"], 1);
         assert_eq!(encoded["maximum_count"], 4);
         assert!(encoded.get("variation").is_none());
     }

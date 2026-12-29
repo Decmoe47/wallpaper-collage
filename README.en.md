@@ -27,8 +27,8 @@ Requires Windows 10 or 11 (x64) and the Microsoft Edge WebView2 Runtime. If Wind
 The app follows your Windows display language by default. It uses Simplified Chinese for Chinese, Japanese for Japanese, and English otherwise. Changes under **Settings → Language** take effect immediately and persist across restarts.
 
 1. Open **Sources** and add images or folders. Enable **Include subfolders** to scan nested folders.
-2. Open **Layout & size** to set the image count (2–16), single-image probability, spacing, emphasis, and cropping.
-   - **Single image (%)** defaults to 0%, so every wallpaper is a collage. At 100%, the app only uses eligible single images. If none qualify, it shows a message and skips that run. At intermediate values, it chooses at random according to the percentage and falls back to a collage if needed.
+2. Open **Layout & size** to set the image count (1–16), single-image probability, spacing, emphasis, and cropping.
+   - **Single image (%)** defaults to 0%, which uses the count range. A draw of 1 uses the same eligibility and cooldown rules as single-image mode. If no image fits, the app uses 2 images when allowed or skips the run with a message. At 100%, the app only uses eligible single images. If none qualify, it shows a message and skips that run. At intermediate values, it chooses at random according to the percentage and falls back to a collage if needed.
    - Once used alone, an image is excluded from both modes for the next 10 generations. If there are too few images, the app brings back the oldest ones first. You can still replay any entry in **History**.
    - Each dimension must be at least 80% of the target, and scaling to fill without stretching must crop at most 5% of the image area. Single images use **Crop to fill** as configured, with no spacing. Both manual and scheduled results appear in **History**.
 3. Select **Shuffle** to try another layout. Set the minimum and maximum to the same value for a fixed image count.

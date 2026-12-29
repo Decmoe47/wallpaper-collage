@@ -933,12 +933,12 @@ function App() {
                   {row(
                     t("拼贴张数"),
                     <>
-                      {spin("minimum_count", 2, s.maximum_count)}{t("至")}
+                      {spin("minimum_count", 1, s.maximum_count)}{t("至")}
                       {spin("maximum_count", s.minimum_count, 16)}
                     </>,
                   )}
                   {row(t("单图概率 (%)"), spin("single_probability", 0, 100))}
-                  <Caption1>{t("0% 只拼贴，100% 只用匹配目标尺寸的单图。中间值找不到匹配单图时改用拼贴。")}</Caption1>
+                  <Caption1>{t("0% 按拼贴张数生成，抽到 1 张也会筛选匹配的单图。100% 只用匹配的单图。")}</Caption1>
                   {row(t("间距 (px)"), spin("gap", 0, 32, 4))}
                   {row(
                     t("主体突出"),
