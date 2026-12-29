@@ -68,6 +68,30 @@ pub fn contain(tile: Rect, aspect: f64) -> Rect {
 
 pub const MAX_IMAGES: usize = 16;
 
+pub fn choose_single(
+    aspects: &[f64],
+    target: f64,
+    probability: u32,
+    seed: u64,
+    enough_pixels: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut rng = Random(seed ^ 0xBF58_476D_1CE4_E5B9);
+    if rng.index(100) >= probability as usize {
+        return None;
+    }
+    let mut selected = None;
+    let mut matches = 0;
+    for (i, &aspect) in aspects.iter().enumerate() {
+        if crop_fraction(aspect, target) <= 0.05 + 1e-9 && enough_pixels(i) {
+            matches += 1;
+            if rng.index(matches) == 0 {
+                selected = Some(i);
+            }
+        }
+    }
+    selected
+}
+
 pub fn choose_count(minimum: usize, maximum: usize, available: usize, seed: u64) -> usize {
     if available == 0 {
         return 0;
@@ -441,6 +465,21 @@ impl Random {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn single_probability_filters_candidates_and_respects_endpoints() {
+        let target = 16.0 / 9.0;
+        let aspects = [0.6, target, target, 1.75];
+        let pick = |chance, seed| choose_single(&aspects, target, chance, seed, |i| i != 1);
+        let mut hits = 0;
+        for seed in 0..1000 {
+            assert_eq!(pick(0, seed), None);
+            assert!(matches!(pick(100, seed), Some(2 | 3)));
+            hits += usize::from(pick(50, seed).is_some());
+        }
+        assert!((440..560).contains(&hits));
+        assert_eq!(choose_single(&[0.6], target, 100, 1, |_| true), None);
+    }
+
     use super::*;
     use std::collections::HashSet;
 

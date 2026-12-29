@@ -443,7 +443,7 @@ mod tests {
         }
         let first = library.join("picture.png");
         let second = library.join("nested/picture.png");
-        RgbImage::from_pixel(80, 120, Rgb([200, 120, 40]))
+        RgbImage::from_pixel(480, 270, Rgb([200, 120, 40]))
             .save(&first)
             .unwrap();
         RgbImage::from_pixel(90, 130, Rgb([30, 170, 220]))
@@ -509,6 +509,7 @@ mod tests {
             );
         }
 
+        settings.options.single_probability = 100;
         settings.excluded.insert(second.canonicalize().unwrap());
         tasks
             .send(Task::Generate {
@@ -536,6 +537,7 @@ mod tests {
             directory: Some(history),
             ..Schedule::default()
         };
+        settings.options.single_probability = 0;
         settings.excluded.clear();
         tasks
             .send(Task::Scheduled {
@@ -613,6 +615,7 @@ mod tests {
         drop(tasks);
         let mut settings: Settings = catalog::read_json(&data.join("settings.json")).unwrap();
         assert!(settings.current_output.mode == OutputMode::Copy);
+        settings.options.single_probability = 100;
         settings.excluded.insert(second.canonicalize().unwrap());
         let previous_copy = identity(&current);
         let (tasks, events, _) = worker::start(data.clone(), settings.clone());

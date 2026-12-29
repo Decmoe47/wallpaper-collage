@@ -839,6 +839,9 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                         let gap = n;
                         app.change_options(|opts| opts.gap = gap as u32)
                     }
+                    "change_single_probability" => {
+                        app.change_options(|opts| opts.single_probability = n.clamp(0, 100) as u32)
+                    }
                     "change_emphasis" => {
                         let emphasis = n;
                         app.change_options(|opts| opts.emphasis = emphasis as u32)
@@ -1005,6 +1008,7 @@ impl Controller {
         ui.set_minimum_count(options.minimum_count as i32);
         ui.set_maximum_count(options.maximum_count as i32);
         ui.set_gap(options.gap as i32);
+        ui.put("single_probability", json!(options.single_probability));
         ui.set_emphasis(options.emphasis as i32);
         ui.set_background_index(options.background as i32);
         ui.set_crop(options.crop);

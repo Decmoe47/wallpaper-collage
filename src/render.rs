@@ -23,6 +23,7 @@ pub struct Options {
     pub height: u32,
     pub minimum_count: usize,
     pub maximum_count: usize,
+    pub single_probability: u32,
     pub gap: u32,
     pub emphasis: u32,
     pub crop: bool,
@@ -38,6 +39,7 @@ struct SavedOptions {
     maximum_count: Option<usize>,
     count: Option<usize>,
     variation: Option<usize>,
+    single_probability: Option<u32>,
     gap: Option<u32>,
     emphasis: Option<u32>,
     crop: Option<bool>,
@@ -58,6 +60,9 @@ impl From<SavedOptions> for Options {
             height: saved.height.unwrap_or(defaults.height),
             minimum_count: saved.minimum_count.unwrap_or(minimum),
             maximum_count: saved.maximum_count.unwrap_or(maximum),
+            single_probability: saved
+                .single_probability
+                .unwrap_or(defaults.single_probability),
             gap: saved.gap.unwrap_or(defaults.gap),
             emphasis: saved.emphasis.unwrap_or(defaults.emphasis),
             crop: saved.crop.unwrap_or(defaults.crop),
@@ -76,6 +81,7 @@ impl Default for Options {
             height: 1080,
             minimum_count: 4,
             maximum_count: 8,
+            single_probability: 0,
             gap: 12,
             emphasis: 55,
             crop: true,
@@ -89,8 +95,9 @@ impl Options {
         if !valid_size(self.width, self.height) {
             (self.width, self.height) = (1920, 1080);
         }
-        self.maximum_count = self.maximum_count.clamp(1, layout::MAX_IMAGES);
-        self.minimum_count = self.minimum_count.clamp(1, self.maximum_count);
+        self.maximum_count = self.maximum_count.clamp(2, layout::MAX_IMAGES);
+        self.minimum_count = self.minimum_count.clamp(2, self.maximum_count);
+        self.single_probability = self.single_probability.min(100);
         self.gap = self.gap.min(32);
         self.emphasis = self.emphasis.min(100);
         self.background = self.background.min(BACKGROUNDS.len() - 1);
@@ -126,32 +133,78 @@ pub struct RenderError {
 }
 
 impl Composition {
-    pub fn create(assets: &[&Asset], options: Options, seed: u64) -> Option<Self> {
+    pub fn create(assets: &[&Asset], options: Options, seed: u64) -> Result<Self, &'static str> {
+        Self::build(assets, options, seed, false)
+    }
+
+    pub fn replay(assets: &[&Asset], options: Options, seed: u64) -> Result<Self, &'static str> {
+        Self::build(assets, options, seed, true)
+    }
+
+    fn build(
+        assets: &[&Asset],
+        options: Options,
+        seed: u64,
+        replay: bool,
+    ) -> Result<Self, &'static str> {
         let aspects: Vec<_> = assets.iter().map(|asset| asset.aspect()).collect();
         let fill = if options.crop {
             Fill::Gentle
         } else {
             Fill::Contain
         };
-        let count = layout::choose_count(
-            options.minimum_count,
-            options.maximum_count,
-            assets.len(),
-            seed,
-        );
-        let tiles = layout::generate(
-            &aspects,
-            (options.width, options.height),
-            options.gap,
-            count,
-            options.emphasis,
-            fill,
-            seed,
-        );
+        let canvas = Rect {
+            x: 0,
+            y: 0,
+            w: options.width,
+            h: options.height,
+        };
+        let single = if replay {
+            (assets.len() == 1).then_some(0)
+        } else {
+            layout::choose_single(
+                &aspects,
+                canvas.aspect(),
+                options.single_probability,
+                seed,
+                |i| {
+                    let [w, h] = assets[i].dimensions;
+                    w >= (options.width * 4).div_ceil(5) && h >= (options.height * 4).div_ceil(5)
+                },
+            )
+        };
+        let tiles = if let Some(image) = single {
+            vec![Tile {
+                image,
+                rect: canvas,
+            }]
+        } else {
+            if !replay && options.single_probability == 100 {
+                return Err("没有匹配目标尺寸的单图，请添加图片或降低单图概率");
+            }
+            if assets.len() < 2 {
+                return Err("拼贴至少需要 2 张可用图片");
+            }
+            let count = layout::choose_count(
+                options.minimum_count,
+                options.maximum_count,
+                assets.len(),
+                seed,
+            );
+            layout::generate(
+                &aspects,
+                (options.width, options.height),
+                options.gap,
+                count,
+                options.emphasis,
+                fill,
+                seed,
+            )
+        };
         if tiles.is_empty() {
-            return None;
+            return Err("无法匹配当前画布，请减少间距或图片数量");
         }
-        Some(Self {
+        Ok(Self {
             options,
             tiles: tiles
                 .into_iter()
@@ -408,11 +461,11 @@ mod tests {
     fn legacy_count_and_variation_migrate_to_an_inclusive_range() {
         let options: Options =
             serde_json::from_str(r#"{"count":2,"variation":2,"gap":8,"crop":false}"#).unwrap();
-        assert_eq!((options.minimum_count, options.maximum_count), (1, 4));
+        assert_eq!((options.minimum_count, options.maximum_count), (2, 4));
         assert_eq!(options.gap, 8);
         assert!(!options.crop);
         let encoded = serde_json::to_value(options).unwrap();
-        assert_eq!(encoded["minimum_count"], 1);
+        assert_eq!(encoded["minimum_count"], 2);
         assert_eq!(encoded["maximum_count"], 4);
         assert!(encoded.get("variation").is_none());
     }

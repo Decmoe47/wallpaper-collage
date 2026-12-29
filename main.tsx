@@ -882,12 +882,14 @@ function App() {
                 <>
                   <b>拼贴布局</b>
                   {row(
-                    "图片数量",
+                    "拼贴张数",
                     <>
-                      {spin("minimum_count", 1, s.maximum_count)}至
+                      {spin("minimum_count", 2, s.maximum_count)}至
                       {spin("maximum_count", s.minimum_count, 16)}
                     </>,
                   )}
+                  {row("单图概率 (%)", spin("single_probability", 0, 100))}
+                  <Caption1>0% 只拼贴，100% 只用匹配目标尺寸的单图。中间值找不到匹配单图时改用拼贴。</Caption1>
                   {row("间距 (px)", spin("gap", 0, 32, 4))}
                   {row(
                     "主体突出",

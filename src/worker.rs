@@ -7,7 +7,7 @@ use crate::{
 use image::{RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -347,7 +347,10 @@ impl OutputJob {
     }
 }
 
+const SINGLE_COOLDOWN: usize = 10;
+
 struct Worker {
+    recent: VecDeque<Option<PathBuf>>,
     catalog: Catalog,
     history: catalog::History,
     cache: Thumbnails,
@@ -367,9 +370,21 @@ impl Worker {
         stop: Arc<AtomicBool>,
         events: Sender<Event>,
     ) -> Self {
+        let history = catalog::History::open(&data);
+        let recent = history
+            .batches
+            .iter()
+            .rev()
+            .take(SINGLE_COOLDOWN)
+            .map(|batch| match batch.paths.as_slice() {
+                [path] => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
         Self {
             catalog: Catalog::open(&data),
-            history: catalog::History::open(&data),
+            history,
+            recent,
             cache: Thumbnails::new(),
             disabled_paths: Vec::new(),
             unreadable: HashSet::new(),
@@ -813,6 +828,52 @@ impl Worker {
         }
     }
 
+    fn accept_composition(&mut self, composition: Composition) {
+        let single = (composition.counts().0 == 1)
+            .then(|| composition.source_paths().next().unwrap().to_owned());
+        self.recent.push_front(single);
+        self.recent.truncate(SINGLE_COOLDOWN);
+        self.composition = Some(Arc::new(composition));
+    }
+
+    fn random_composition(&self, seed: u64) -> Result<Option<Composition>, &'static str> {
+        let options = self.settings.options;
+        let mut deferred = Vec::new();
+        let mut assets = Vec::new();
+        for asset in self
+            .catalog
+            .assets
+            .iter()
+            .filter(|a| self.is_ready(&a.path))
+        {
+            if let Some(age) = self
+                .recent
+                .iter()
+                .position(|p| p.as_ref() == Some(&asset.path))
+            {
+                deferred.push((age, asset));
+            } else {
+                assets.push(asset);
+            }
+        }
+        if assets.is_empty() && deferred.is_empty() {
+            return Ok(None);
+        }
+        // Older singles return first, only when the remaining pool cannot serve the request.
+        deferred.sort_unstable_by_key(|&(age, _)| age);
+        loop {
+            let result = Composition::create(&assets, options, seed);
+            if deferred.is_empty()
+                || result
+                    .as_ref()
+                    .is_ok_and(|c| c.counts().0 == 1 || assets.len() >= options.minimum_count)
+            {
+                return result.map(Some);
+            }
+            assets.push(deferred.pop().unwrap().1);
+        }
+    }
+
     fn preview(&mut self, seed: u64) -> Event {
         self.composition = None;
         let mut status = if self.settings.sources.is_empty() {
@@ -828,25 +889,20 @@ impl Worker {
             if self.stopped() {
                 break;
             }
-            let assets: Vec<_> = self
-                .catalog
-                .assets
-                .iter()
-                .filter(|asset| self.is_ready(&asset.path))
-                .collect();
-            let Some(composition) = Composition::create(&assets, self.settings.options, seed)
-            else {
-                if !assets.is_empty() {
-                    status = "无法匹配当前画布，请减少间距或图片数量".into();
+            let composition = match self.random_composition(seed) {
+                Ok(None) => break,
+                Ok(Some(value)) => value,
+                Err(message) => {
+                    status = message.into();
+                    break;
                 }
-                break;
             };
             match composition.render(Some(&mut self.cache), Some(&self.stop)) {
                 Ok(rendered) => {
                     (count, portraits) = composition.counts();
                     image = Some(rendered);
                     tiles = composition.preview_tiles();
-                    self.composition = Some(Arc::new(composition));
+                    self.accept_composition(composition);
                     status = "预览已更新".into();
                     break;
                 }
@@ -892,7 +948,8 @@ impl Worker {
             maximum_count: assets.len(),
             ..self.settings.options
         };
-        let composition = Composition::create(&assets, options, seed)
+        let composition = Composition::replay(&assets, options, seed)
+            .ok()
             .filter(|composition| composition.counts().0 == assets.len())
             .ok_or_else(|| "无法用整组图片拼贴，请调整画布尺寸或间距".to_owned())?;
         let image = composition
@@ -900,7 +957,7 @@ impl Worker {
             .map_err(|error| error.message)?;
         let (count, portraits) = composition.counts();
         let tiles = composition.preview_tiles();
-        self.composition = Some(Arc::new(composition));
+        self.accept_composition(composition);
         Ok(Event::Preview {
             image: Some(image),
             tiles,
@@ -949,15 +1006,10 @@ impl Worker {
             if self.stopped() {
                 return (READ_CANCELLED.into(), None);
             }
-            let assets: Vec<_> = self
-                .catalog
-                .assets
-                .iter()
-                .filter(|asset| self.is_ready(&asset.path))
-                .collect();
-            let Some(composition) = Composition::create(&assets, self.settings.options, seed)
-            else {
-                break;
+            let composition = match self.random_composition(seed) {
+                Ok(None) => break,
+                Ok(Some(value)) => value,
+                Err(message) => return (message.into(), None),
             };
             let full = match composition.render(None, Some(&self.stop)) {
                 _ if self.stopped() => return (READ_CANCELLED.into(), None),
@@ -968,7 +1020,7 @@ impl Worker {
                     continue;
                 }
             };
-            self.composition = Some(Arc::new(composition));
+            self.accept_composition(composition);
             let mut outcomes = Vec::new();
             if schedule.apply {
                 let path = self.data.join("desktop.bmp");
@@ -1113,7 +1165,7 @@ mod tests {
         let output = directory.join("output");
         fs::create_dir_all(&output).unwrap();
         let source = directory.join("original.png");
-        RgbImage::from_pixel(160, 240, Rgb([70, 140, 210]))
+        RgbImage::from_pixel(480, 270, Rgb([70, 140, 210]))
             .save(&source)
             .unwrap();
         let mut settings = Settings {
@@ -1125,6 +1177,7 @@ mod tests {
             options: Options {
                 width: 480,
                 height: 270,
+                single_probability: 100,
                 ..Options::default()
             },
             ..Settings::default()
@@ -1450,7 +1503,7 @@ mod tests {
         let keep = source.join("album-copy/keep.bmp");
         for path in [&manual, &nested, &keep] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            RgbImage::from_pixel(64, 48, Rgb([20, 100, 130]))
+            RgbImage::from_pixel(320, 240, Rgb([20, 100, 130]))
                 .save(path)
                 .unwrap();
         }
@@ -1460,8 +1513,7 @@ mod tests {
             options: Options {
                 width: 320,
                 height: 240,
-                minimum_count: 1,
-                maximum_count: 1,
+                single_probability: 100,
                 ..Options::default()
             },
             ..Settings::default()
@@ -1591,12 +1643,58 @@ mod tests {
     }
 
     #[test]
+    fn single_cooldown_covers_both_modes_and_releases_oldest_first() {
+        let directory = test_directory("single-cooldown");
+        fs::create_dir_all(&directory).unwrap();
+        let (events, _results) = channel();
+        let mut worker = Worker::new(
+            directory.clone(),
+            Settings::default(),
+            Arc::new(AtomicBool::new(false)),
+            events,
+        );
+        worker.settings.options = Options {
+            width: 320,
+            height: 240,
+            minimum_count: 2,
+            maximum_count: 2,
+            single_probability: 100,
+            ..Options::default()
+        };
+        for i in 0..3 {
+            let path = directory.join(format!("{i}.bmp"));
+            RgbImage::new(320, 240).save(&path).unwrap();
+            worker.catalog.assets.push(Asset::from_path(path).unwrap());
+        }
+        let mut singles = Vec::new();
+        for _ in 0..3 {
+            let c = worker.random_composition(1).unwrap().unwrap();
+            let path = c.source_paths().next().unwrap().to_owned();
+            assert!(!singles.contains(&path));
+            singles.push(path);
+            worker.accept_composition(c);
+        }
+        let next = worker.random_composition(1).unwrap().unwrap();
+        assert_eq!(next.source_paths().next().unwrap(), singles[0]);
+        worker.settings.options.single_probability = 0;
+        for seed in 0..SINGLE_COOLDOWN {
+            let c = worker.random_composition(seed as u64).unwrap().unwrap();
+            assert_eq!(c.counts().0, 2);
+            assert!(!c.source_paths().any(|p| p == singles[2]));
+            worker.accept_composition(c);
+        }
+        assert!(worker.recent.iter().all(Option::is_none));
+        drop(worker);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn manual_generation_records_history_for_every_image_use() {
         let directory = test_directory("manual-history");
         let sources = directory.join("sources");
         fs::create_dir_all(&sources).unwrap();
         let original = sources.join("original.bmp");
-        RgbImage::from_pixel(160, 120, Rgb([40, 120, 180]))
+        RgbImage::from_pixel(480, 270, Rgb([40, 120, 180]))
             .save(&original)
             .unwrap();
         let data = directory.join("data");
@@ -1605,8 +1703,7 @@ mod tests {
             options: Options {
                 width: 480,
                 height: 270,
-                minimum_count: 1,
-                maximum_count: 1,
+                single_probability: 100,
                 ..Options::default()
             },
             ..Settings::default()
@@ -1659,6 +1756,11 @@ mod tests {
             assert_eq!(batch.paths, vec![canonical.clone()]);
             assert!(batch.generated_at > 0);
         }
+        worker.settings.options.single_probability = 0;
+        assert!(matches!(
+            worker.replay_history(vec![canonical], 4),
+            Ok(Event::Preview { count: 1, tiles, .. }) if tiles[0].bounds == [0.0, 0.0, 1.0, 1.0]
+        ));
         assert!(!data.join("original.bmp").exists());
         assert_eq!(
             fs::read_dir(&data)
@@ -1683,7 +1785,7 @@ mod tests {
         fs::create_dir_all(&sources).unwrap();
         fs::create_dir_all(&output).unwrap();
         let original = sources.join("original.bmp");
-        RgbImage::from_pixel(160, 120, Rgb([190, 110, 50]))
+        RgbImage::from_pixel(480, 270, Rgb([190, 110, 50]))
             .save(&original)
             .unwrap();
         let data = directory.join("data");
@@ -1698,8 +1800,7 @@ mod tests {
             options: Options {
                 width: 480,
                 height: 270,
-                minimum_count: 1,
-                maximum_count: 1,
+                single_probability: 100,
                 ..Options::default()
             },
             ..Settings::default()
@@ -1861,8 +1962,7 @@ mod tests {
             options: Options {
                 width: 480,
                 height: 270,
-                minimum_count: 1,
-                maximum_count: 1,
+                single_probability: 100,
                 ..Options::default()
             },
             ..Settings::default()
