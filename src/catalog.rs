@@ -387,7 +387,12 @@ fn dimensions(path: &Path) -> image::ImageResult<[u32; 2]> {
 
 pub fn decode(asset: &Asset) -> image::ImageResult<image::DynamicImage> {
     if fingerprint(&asset.path.metadata()?) != asset.fingerprint {
-        return Err(io::Error::other("图片文件已更改，请刷新来源后重试").into());
+        return Err(io::Error::other(tr!(
+            "图片文件已更改，请刷新来源后重试",
+            "Image changed. Refresh sources and retry.",
+            "画像が変更されました。ソースを更新して再試行してください"
+        ))
+        .into());
     }
     decode_path(&asset.path)
 }

@@ -22,6 +22,7 @@ use std::{
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub language: crate::i18n::Language,
     pub sources: Vec<PathBuf>,
     pub disabled_folders: HashSet<PathBuf>,
     pub excluded: HashSet<PathBuf>,
@@ -84,6 +85,7 @@ impl Default for Settings {
             format: Format::Png,
             schedule: Schedule::default(),
             current_output: CurrentOutput::default(),
+            language: Default::default(),
             close_to_tray: false,
             hotkey: "Ctrl+Shift+W".into(),
             last_update_check: None,
@@ -237,7 +239,13 @@ pub fn start(
     (tasks, results, stop)
 }
 
-pub const READ_CANCELLED: &str = "已停止读取图片";
+pub fn read_cancelled() -> &'static str {
+    tr!(
+        "已停止读取图片",
+        "Loading stopped",
+        "読み込みを停止しました"
+    )
+}
 
 struct OutputJob {
     id: u64,
@@ -272,9 +280,13 @@ impl OutputQueue {
                     if !job.cancelled.load(Ordering::Relaxed) {
                         let _ = events.send(Event::OutputFinished {
                             id: job.id,
-                            error: result
-                                .err()
-                                .map(|error| format!("更新当前壁纸文件失败：{error}")),
+                            error: result.err().map(|error| {
+                                tr_format!(
+                                    "更新当前壁纸文件失败：{error}",
+                                    "Cannot update current wallpaper files: {error}",
+                                    "現在の壁紙ファイルを更新できません：{error}"
+                                )
+                            }),
                         });
                     }
                 }
@@ -409,10 +421,24 @@ impl Worker {
                 };
                 self.update_settings(settings);
                 let settings_write = self.save_settings();
-                let _ = events.send(Event::Progress("正在生成预览…".into()));
+                let _ = events.send(Event::Progress(
+                    tr!(
+                        "正在生成预览…",
+                        "Generating preview…",
+                        "プレビューを生成中…"
+                    )
+                    .into(),
+                ));
                 let mut preview = self.preview(seed);
                 if browse.is_some() && !self.stopped() {
-                    let _ = events.send(Event::Progress("正在读取缩略图…".into()));
+                    let _ = events.send(Event::Progress(
+                        tr!(
+                            "正在读取缩略图…",
+                            "Loading thumbnails…",
+                            "サムネイルを読み込み中…"
+                        )
+                        .into(),
+                    ));
                 }
                 let library = self.library(browse.as_ref());
                 let library = if self.stopped() {
@@ -422,10 +448,14 @@ impl Worker {
                 };
                 if let Event::Preview { status, .. } = &mut preview {
                     if self.stopped() {
-                        *status = READ_CANCELLED.into();
+                        *status = read_cancelled().into();
                     }
-                    append_write_error(status, "图片索引", index_write);
-                    append_write_error(status, "设置", settings_write);
+                    append_write_error(
+                        status,
+                        tr!("图片索引", "Image index", "画像インデックス"),
+                        index_write,
+                    );
+                    append_write_error(status, tr!("设置", "Settings", "設定"), settings_write);
                 }
                 let output = self.prepare_output(None, events);
                 let sent = events.send(library).is_ok() && events.send(preview).is_ok();
@@ -435,9 +465,14 @@ impl Worker {
             Task::Browse(browse) => {
                 let library = self.library(Some(&browse));
                 if self.stopped() {
-                    return events.send(Event::Finished(READ_CANCELLED.into())).is_ok();
+                    return events
+                        .send(Event::Finished(read_cancelled().into()))
+                        .is_ok();
                 }
-                events.send(library).is_ok() && events.send(Event::Finished("就绪".into())).is_ok()
+                events.send(library).is_ok()
+                    && events
+                        .send(Event::Finished(tr!("就绪", "Ready", "準備完了").into()))
+                        .is_ok()
             }
             Task::History { page, query } => {
                 let query = query.trim().to_lowercase();
@@ -490,7 +525,9 @@ impl Worker {
                         filtered: !query.is_empty(),
                     })
                     .is_ok()
-                    && events.send(Event::Finished("就绪".into())).is_ok()
+                    && events
+                        .send(Event::Finished(tr!("就绪", "Ready", "準備完了").into()))
+                        .is_ok()
             }
             Task::Generate {
                 settings,
@@ -507,8 +544,8 @@ impl Worker {
                     Ok(())
                 };
                 if let Event::Preview { status, .. } = &mut preview {
-                    append_write_error(status, "历史记录", history_write);
-                    append_write_error(status, "设置", settings_write);
+                    append_write_error(status, tr!("历史记录", "History", "履歴"), history_write);
+                    append_write_error(status, tr!("设置", "Settings", "設定"), settings_write);
                 }
                 let output = self.prepare_output(None, events);
                 let sent = events.send(self.library(browse.as_ref())).is_ok()
@@ -524,7 +561,7 @@ impl Worker {
                 if let Event::Preview { status, .. } = &mut preview {
                     append_write_error(
                         status,
-                        "历史记录",
+                        tr!("历史记录", "History", "履歴"),
                         self.record_history(GenerationSource::Manual),
                     );
                 }
@@ -548,7 +585,7 @@ impl Worker {
                 }
                 let result = self
                     .save_settings()
-                    .map_err(|error| write_error("设置", &error));
+                    .map_err(|error| write_error(tr!("设置", "Settings", "設定"), &error));
                 let output = if output_changed {
                     self.prepare_output(None, events)
                 } else {
@@ -557,7 +594,9 @@ impl Worker {
                 let sent = if preferences_only {
                     events.send(Event::PreferencesSaved(result)).is_ok()
                 } else {
-                    let status = result.err().unwrap_or_else(|| "设置已保存".into());
+                    let status = result.err().unwrap_or_else(|| {
+                        tr!("设置已保存", "Settings saved", "設定を保存しました").into()
+                    });
                     events.send(self.library(None)).is_ok()
                         && events.send(Event::Finished(status)).is_ok()
                 };
@@ -572,7 +611,9 @@ impl Worker {
                 true
             }
             Task::Redraw => events
-                .send(self.render_preview("预览已恢复".into()))
+                .send(self.render_preview(
+                    tr!("预览已恢复", "Preview restored", "プレビューを復元しました").into(),
+                ))
                 .is_ok(),
             Task::Scheduled {
                 settings,
@@ -584,15 +625,30 @@ impl Worker {
                     return self.scan_cancelled(events);
                 };
                 self.update_settings(settings);
-                let _ = events.send(Event::Progress("正在定时生成壁纸…".into()));
+                let _ = events.send(Event::Progress(
+                    tr!(
+                        "正在定时生成壁纸…",
+                        "Generating scheduled wallpaper…",
+                        "壁紙を定期生成中…"
+                    )
+                    .into(),
+                ));
                 let (mut status, rendered) = self.scheduled(seed);
                 let history_write = if rendered.is_some() {
                     self.record_history(GenerationSource::Scheduled)
                 } else {
                     Ok(())
                 };
-                append_write_error(&mut status, "历史记录", history_write);
-                append_write_error(&mut status, "图片索引", index_write);
+                append_write_error(
+                    &mut status,
+                    tr!("历史记录", "History", "履歴"),
+                    history_write,
+                );
+                append_write_error(
+                    &mut status,
+                    tr!("图片索引", "Image index", "画像インデックス"),
+                    index_write,
+                );
                 let output =
                     rendered.and_then(|rendered| self.prepare_output(Some(rendered), events));
                 let sent = if preview {
@@ -613,12 +669,20 @@ impl Worker {
                 let status = self
                     .export(&path, Some(format))
                     .map(|()| {
-                        format!(
+                        tr_format!(
                             "已导出 {}",
+                            "Exported {}",
+                            "{} を書き出しました",
                             path.file_name().unwrap_or_default().to_string_lossy()
                         )
                     })
-                    .unwrap_or_else(|error| format!("导出失败 · {error}"));
+                    .unwrap_or_else(|error| {
+                        tr_format!(
+                            "导出失败 · {error}",
+                            "Export failed · {error}",
+                            "書き出しに失敗しました · {error}"
+                        )
+                    });
                 events.send(Event::Finished(status)).is_ok()
             }
             Task::Apply => {
@@ -628,8 +692,21 @@ impl Worker {
                     .and_then(|()| {
                         platform::apply_wallpaper(&path).map_err(|error| error.to_string())
                     })
-                    .map(|()| "已设为 Windows 桌面壁纸".to_owned())
-                    .unwrap_or_else(|error| format!("设置壁纸失败 · {error}"));
+                    .map(|()| {
+                        tr!(
+                            "已设为 Windows 桌面壁纸",
+                            "Set as Windows wallpaper",
+                            "Windows の壁紙に設定しました"
+                        )
+                        .to_owned()
+                    })
+                    .unwrap_or_else(|error| {
+                        tr_format!(
+                            "设置壁纸失败 · {error}",
+                            "Cannot set wallpaper · {error}",
+                            "壁紙を設定できません · {error}"
+                        )
+                    });
                 events.send(Event::Finished(status)).is_ok()
             }
             Task::UpdateChecked(at) => {
@@ -699,8 +776,11 @@ impl Worker {
             &self.stop,
             |count| {
                 if last_update.elapsed() >= Duration::from_millis(150) {
-                    let _ =
-                        events.send(Event::Progress(format!("正在读取图片… 已检查 {count} 项")));
+                    let _ = events.send(Event::Progress(tr_format!(
+                        "正在读取图片… 已检查 {count} 项",
+                        "Loading images… {count} items checked",
+                        "画像を読み込み中… {count} 件確認済み"
+                    )));
                     last_update = Instant::now();
                 }
             },
@@ -877,9 +957,17 @@ impl Worker {
     fn preview(&mut self, seed: u64) -> Event {
         self.composition = None;
         let mut status = if self.settings.sources.is_empty() {
-            "请添加图片来源"
+            tr!(
+                "请添加图片来源",
+                "Add an image source",
+                "画像ソースを追加してください"
+            )
         } else {
-            "没有可用于拼贴的图片"
+            tr!(
+                "没有可用于拼贴的图片",
+                "No images available for a collage",
+                "コラージュに使用できる画像がありません"
+            )
         }
         .to_owned();
         let mut image = None;
@@ -903,7 +991,8 @@ impl Worker {
                     image = Some(rendered);
                     tiles = composition.preview_tiles();
                     self.accept_composition(composition);
-                    status = "预览已更新".into();
+                    status =
+                        tr!("预览已更新", "Preview updated", "プレビューを更新しました").into();
                     break;
                 }
                 Err(_) if self.stopped() => break,
@@ -914,11 +1003,15 @@ impl Worker {
             }
         }
         if self.stopped() {
-            status = READ_CANCELLED.into();
+            status = read_cancelled().into();
         }
         let skipped = self.unreadable.len() + self.catalog.skipped;
         if skipped > 0 {
-            status.push_str(&format!(" · 跳过 {skipped} 项"));
+            status.push_str(&tr_format!(
+                " · 跳过 {skipped} 项",
+                " · Skipped: {skipped}",
+                " · {skipped} 件スキップ"
+            ));
         }
         Event::Preview {
             image,
@@ -938,7 +1031,11 @@ impl Worker {
                         .file_name()
                         .unwrap_or(path.as_os_str())
                         .to_string_lossy();
-                    format!("无法重新拼贴：无法读取 {name} · {error}")
+                    tr_format!(
+                        "无法重新拼贴：无法读取 {name} · {error}",
+                        "Cannot rebuild collage. Cannot read {name} · {error}",
+                        "再作成できません。{name} を読み込めません · {error}"
+                    )
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -951,7 +1048,14 @@ impl Worker {
         let composition = Composition::replay(&assets, options, seed)
             .ok()
             .filter(|composition| composition.counts().0 == assets.len())
-            .ok_or_else(|| "无法用整组图片拼贴，请调整画布尺寸或间距".to_owned())?;
+            .ok_or_else(|| {
+                tr!(
+                    "无法用整组图片拼贴，请调整画布尺寸或间距",
+                    "Group does not fit. Adjust canvas size or spacing.",
+                    "全画像が収まりません。サイズまたは間隔を調整してください"
+                )
+                .to_owned()
+            })?;
         let image = composition
             .render(Some(&mut self.cache), Some(&self.stop))
             .map_err(|error| error.message)?;
@@ -963,7 +1067,12 @@ impl Worker {
             tiles,
             count,
             portraits,
-            status: "已重新拼贴历史图片".into(),
+            status: tr!(
+                "已重新拼贴历史图片",
+                "Collage rebuilt from history",
+                "履歴から再作成しました"
+            )
+            .into(),
         })
     }
 
@@ -982,7 +1091,7 @@ impl Worker {
             }
         }
         if self.stopped() {
-            status = READ_CANCELLED.into();
+            status = read_cancelled().into();
         }
         Event::Preview {
             image,
@@ -996,15 +1105,36 @@ impl Worker {
     fn scheduled(&mut self, seed: u64) -> (String, Option<RgbImage>) {
         let schedule = self.settings.schedule.clone();
         if !schedule.enabled {
-            return ("定时生成未启用".into(), None);
+            return (
+                tr!(
+                    "定时生成未启用",
+                    "Scheduled generation is off",
+                    "定期生成は無効です"
+                )
+                .into(),
+                None,
+            );
         }
         if !schedule.ready() {
-            return ("定时任务需要选择输出方式".into(), None);
+            return (
+                tr!(
+                    "定时任务需要选择输出方式",
+                    "Choose an output method for scheduled generation",
+                    "定期生成の出力方法を選択してください"
+                )
+                .into(),
+                None,
+            );
         }
-        let mut error = "当前没有可用于定时拼贴的图片".to_owned();
+        let mut error = tr!(
+            "当前没有可用于定时拼贴的图片",
+            "No images for scheduled generation",
+            "定期生成に使用できる画像がありません"
+        )
+        .to_owned();
         for _ in 0..=12 {
             if self.stopped() {
-                return (READ_CANCELLED.into(), None);
+                return (read_cancelled().into(), None);
             }
             let composition = match self.random_composition(seed) {
                 Ok(None) => break,
@@ -1012,7 +1142,7 @@ impl Worker {
                 Err(message) => return (message.into(), None),
             };
             let full = match composition.render(None, Some(&self.stop)) {
-                _ if self.stopped() => return (READ_CANCELLED.into(), None),
+                _ if self.stopped() => return (read_cancelled().into(), None),
                 Ok(full) => full,
                 Err(failed) => {
                     self.unreadable.insert(failed.path);
@@ -1030,9 +1160,16 @@ impl Worker {
                         render::save_desktop_bitmap(&full, &path).map_err(|err| err.to_string())
                     })
                     .and_then(|_| platform::apply_wallpaper(&path).map_err(|err| err.to_string()));
-                outcomes.push(
-                    result.map_or_else(|err| format!("更换失败：{err}"), |_| "已更换壁纸".into()),
-                );
+                outcomes.push(result.map_or_else(
+                    |err| {
+                        tr_format!(
+                            "更换失败：{err}",
+                            "Wallpaper change failed: {err}",
+                            "壁紙の変更に失敗しました：{err}"
+                        )
+                    },
+                    |_| tr!("已更换壁纸", "Wallpaper changed", "壁紙を変更しました").into(),
+                ));
             }
             if let Some(directory) = schedule.directory {
                 let now = SystemTime::now()
@@ -1046,17 +1183,34 @@ impl Worker {
                 );
                 let result = render::save(&full, &directory.join(filename), format);
                 outcomes.push(result.map_or_else(
-                    |err| format!("自动保存失败：{err}"),
-                    |_| "已自动保存".into(),
+                    |err| {
+                        tr_format!(
+                            "自动保存失败：{err}",
+                            "Auto-save failed: {err}",
+                            "自動保存に失敗しました：{err}"
+                        )
+                    },
+                    |_| tr!("已自动保存", "Saved automatically", "自動保存しました").into(),
                 ));
             }
             return (outcomes.join(" · "), Some(full));
         }
-        (format!("定时生成失败 · {error}"), None)
+        (
+            tr_format!(
+                "定时生成失败 · {error}",
+                "Scheduled generation failed · {error}",
+                "定期生成に失敗しました · {error}"
+            ),
+            None,
+        )
     }
 
     fn export(&self, path: &Path, format: Option<Format>) -> Result<(), String> {
-        let composition = self.composition.as_ref().ok_or("当前没有可导出的拼贴")?;
+        let composition = self.composition.as_ref().ok_or(tr!(
+            "当前没有可导出的拼贴",
+            "No collage to export",
+            "書き出せるコラージュがありません"
+        ))?;
         if let Ok(existing) = path.canonicalize()
             && self
                 .catalog
@@ -1064,13 +1218,23 @@ impl Worker {
                 .iter()
                 .any(|asset| asset.path == existing)
         {
-            return Err("请选择其他文件名，以保留源图片".into());
+            return Err(tr!(
+                "请选择其他文件名，以保留源图片",
+                "Choose another file name to preserve the original",
+                "元画像を保護するため別のファイル名を選択してください"
+            )
+            .into());
         }
         if path
             .canonicalize()
             .is_ok_and(|existing| current_output::paths(&self.data).contains(&existing))
         {
-            return Err("请选择其他文件名，以保留当前壁纸输出".into());
+            return Err(tr!(
+                "请选择其他文件名，以保留当前壁纸输出",
+                "Choose another file name to preserve the current wallpaper output",
+                "現在の壁紙の出力を保護するため別のファイル名を選択してください"
+            )
+            .into());
         }
         let full = composition
             .render(None, None)
@@ -1086,9 +1250,17 @@ impl Worker {
 
 fn write_error(label: &str, error: &io::Error) -> String {
     if error.kind() == io::ErrorKind::PermissionDenied {
-        format!("{label}写入失败（拒绝访问）")
+        tr_format!(
+            "{label}写入失败（拒绝访问）",
+            "{label} could not be saved (access denied)",
+            "{label}を保存できません（アクセス拒否）"
+        )
     } else {
-        format!("{label}写入失败（{error}）")
+        tr_format!(
+            "{label}写入失败（{error}）",
+            "{label} could not be saved ({error})",
+            "{label}を保存できません（{error}）"
+        )
     }
 }
 

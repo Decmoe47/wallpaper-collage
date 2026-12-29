@@ -1,3 +1,4 @@
+import { translator } from "./i18n";
 import { createRoot } from "react-dom/client";
 import { useState, useEffect, useLayoutEffect, useRef, ReactNode, KeyboardEvent } from "react";
 import {
@@ -78,7 +79,7 @@ const historySourceLabels = {
   scheduled: "定时自动生成",
   preview_update: "调整后生成",
   unknown: "来源未知",
-};
+} as const;
 type HistoryGroup = {
   generated_at: number;
   source: keyof typeof historySourceLabels;
@@ -159,7 +160,8 @@ function SourcePath({ path }: { path: string }) {
   );
 }
 
-function SidePanel({ sources, visible, onExit, children }: {
+function SidePanel({ t, sources, visible, onExit, children }: {
+  t: ReturnType<typeof translator>;
   sources: boolean;
   visible: boolean;
   onExit: () => void;
@@ -206,9 +208,9 @@ function SidePanel({ sources, visible, onExit, children }: {
       inert={!visible}
       style={{ width, transition: dragging ? "none" : undefined }}>
       <div className="splitter" role="separator" tabIndex={0}
-        aria-label="调整侧栏宽度" aria-orientation="vertical"
+        aria-label={t("调整侧栏宽度")} aria-orientation="vertical"
         aria-valuemin={min} aria-valuemax={max} aria-valuenow={width}
-        title="拖动调整宽度，双击恢复默认"
+        title={t("拖动调整宽度，双击恢复默认")}
         onDoubleClick={() => save(initial)}
         onPointerDown={e => {
           if (e.button !== 0) return;
@@ -251,6 +253,13 @@ const send = (name: string, value: unknown = null, patch: object = {}) =>
   invoke("action", { name, value, patch });
 function App() {
   const [s, set] = useState<Record<string, any>>({});
+  const locale = s.locale || "en-US";
+  const t = translator(locale);
+  useLayoutEffect(() => {
+    if (!s.locale) return;
+    document.documentElement.lang = locale;
+    document.title = t("壁纸拼贴");
+  }, [s.locale]);
   const [lastPanel, setLastPanel] = useState("");
   const gallery = useRef<HTMLDivElement>(null);
   const requestedCapacity = useRef(24);
@@ -358,14 +367,14 @@ function App() {
       sub.then((f) => f());
     };
   }, []);
-  if (!s.app_version) return <ProgressBar />;
+  if (!s.app_version || !s.locale) return <ProgressBar />;
   const busy = !!s.busy;
   const galleryCapacity = gallerySize.columns * gallerySize.rows;
   const resizingGallery = galleryCapacity !== (s.library_page_size ?? 24);
   const historyGroups = (s.history_groups ?? []) as HistoryGroup[];
   const historyPhotoCount = historyGroups.reduce((count, group) => count + group.photos.length, 0);
   const panel = s.panel || "";
-  const visiblePanel = (page === 0 || (page === 1 && panel === "来源")) ? panel : "";
+  const visiblePanel = (page === 0 || (page === 1 && panel === "sources")) ? panel : "";
   if (visiblePanel && visiblePanel !== lastPanel) setLastPanel(visiblePanel);
   if (page >= 2 && lastPanel) setLastPanel("");
   const renderedPanel = visiblePanel || lastPanel;
@@ -422,7 +431,7 @@ function App() {
         // Make room in the scroll pane once aria-expanded has changed.
         requestAnimationFrame(() => trigger.scrollIntoView({ block: "nearest", inline: "nearest" }));
       }}
-      aria-label={key === "emphasis" ? "主体突出" : items.join(" / ")}
+      aria-label={key === "language" ? t("语言") : key === "emphasis" ? t("主体突出") : items.join(" / ")}
       disabled={(busy && action !== "filter") || disabled}
       value={items[key === "emphasis" ? (s[key] - 15) / 40 : s[key] ?? 0]}
       selectedOptions={[String(s[key] ?? 0)]}
@@ -440,7 +449,7 @@ function App() {
   );
   const field = (key: string, action: string, disabled = false) => (
     <Input
-      aria-label={key}
+      aria-label={key === "output_width" ? t("宽度") : t("高度")}
       disabled={busy || disabled}
       value={s[key] || ""}
       onChange={(_, d) => edit(key, d.value)}
@@ -469,7 +478,8 @@ function App() {
     });
     return (
       <SpinButton
-        aria-label={key}
+        aria-label={({ minimum_count: t("最少张数"), maximum_count: t("最多张数"),
+          single_probability: t("单图概率 (%)"), gap: t("间距 (px)") } as Record<string,string>)[key]}
         disabled={busy}
         min={min}
         max={max}
@@ -493,7 +503,7 @@ function App() {
       <MenuTrigger disableButtonEnhancement>
         <button
           title={p.name}
-          aria-label={p.name + (p.excluded_by_folder ? "，来源已禁用" : p.excluded ? "，已排除" : "")}
+          aria-label={p.name + (p.excluded_by_folder ? t("，来源已禁用") : p.excluded ? t("，已排除") : "")}
           className={inGrid ? "photo" : "tile"}
           style={
             inGrid
@@ -519,7 +529,7 @@ function App() {
               />
               {view === "library" && (p.excluded || p.excluded_by_folder) && (
                 <Badge className="excluded" color="important" icon={<EyeOffRegular />}>
-                  {p.excluded_by_folder ? "来源已禁用" : "已排除"}
+                  {p.excluded_by_folder ? t("来源已禁用") : t("已排除")}
                 </Badge>
               )}
               <span className="photoName">{p.name}</span>
@@ -537,14 +547,14 @@ function App() {
                 history ? "copy_history_photo" : view === "library" ? "copy_library_photo" : "copy_preview_photo",
                 j,
               )}>
-              复制图片
+              {t("复制图片")}
             </MenuItem>
             <MenuItem icon={<FolderOpenRegular />}
               onClick={() =>
                 send(history ? "reveal_history_photo" : view === "library" ? "reveal_library_photo" : "reveal_preview_photo", j)
               }
             >
-              打开文件位置
+              {t("打开文件位置")}
             </MenuItem>
             <MenuItem icon={p.excluded ? <EyeRegular /> : <EyeOffRegular />}
               disabled={history || busy || p.excluded_by_folder}
@@ -552,7 +562,7 @@ function App() {
                 send(view === "library" ? "toggle_photo" : "toggle_preview_photo", j)
               }
             >
-              {p.excluded ? "取消排除" : "排除图片"}
+              {p.excluded ? t("取消排除") : t("排除图片")}
             </MenuItem>
           </MenuGroup>
         </MenuList>
@@ -564,12 +574,12 @@ function App() {
     <div className="row">
       <div className="grow">
         {label}
-        <Caption1 title={s[key + "_directory"]}>{s[key + "_directory"] || "未选择目录"}</Caption1>
+        <Caption1 title={s[key + "_directory"]}>{s[key + "_directory"] || t("未选择目录")}</Caption1>
       </div>
-      {button("选择目录", "pick_" + key + "_directory")}
+      {button(t("选择目录"), "pick_" + key + "_directory")}
       {s[key + "_directory"] && (
         <Button appearance="subtle" icon={<DismissRegular />} disabled={busy}
-          title={"清除" + label} aria-label={"清除" + label}
+          title={t("清除") + label} aria-label={t("清除") + label}
           onClick={() => send("clear_" + key + "_directory")} />
       )}
     </div>
@@ -588,36 +598,36 @@ function App() {
     return (
       <>
         <SearchBox
-          aria-label="搜索文件名"
-          placeholder="搜索文件名"
+          aria-label={t("搜索文件名")}
+          placeholder={t("搜索文件名")}
           value={query}
           onChange={(_, d) => edit(key, d.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.nativeEvent.isComposing) submit();
           }}
         />
-        <Button onClick={submit}>搜索</Button>
+        <Button onClick={submit}>{t("搜索")}</Button>
       </>
     );
   };
   const tools = page === 4 ? (
-    <Toolbar aria-label="历史搜索">
+    <Toolbar aria-label={t("历史搜索")}>
       <span className="grow" />
       {search("history_query", "history_page")}
     </Toolbar>
   ) : (
-    <Toolbar aria-label="拼贴工具">
+    <Toolbar aria-label={t("拼贴工具")}>
       <ToolbarButton
         icon={<FolderOpenRegular />}
-        appearance={panel === "来源" ? "subtle" : "transparent"}
-        onClick={() => open("来源")}
+        appearance={panel === "sources" ? "subtle" : "transparent"}
+        onClick={() => open("sources")}
       >
-        图片来源 · {s.source_details?.length || 0}
+        {t("图片来源")} · {s.source_details?.length || 0}
       </ToolbarButton>
       {page === 0 && (
         <>
-          <ToolbarButton icon={<OptionsRegular />} onClick={() => open("布局")}>
-            布局与尺寸
+          <ToolbarButton icon={<OptionsRegular />} onClick={() => open("layout")}>
+            {t("布局与尺寸")}
           </ToolbarButton>
           <ToolbarDivider />
           <ToolbarButton
@@ -625,7 +635,7 @@ function App() {
             disabled={busy || !s.has_assets}
             onClick={() => send("regenerate")}
           >
-            重新拼贴
+            {t("重新拼贴")}
           </ToolbarButton>
           <span className="grow" />
           <ToolbarButton
@@ -633,7 +643,7 @@ function App() {
             disabled={busy || !s.has_preview}
             onClick={() => send("save_wallpaper")}
           >
-            另存为
+            {t("另存为")}
           </ToolbarButton>
           <Button
             appearance="primary"
@@ -641,7 +651,7 @@ function App() {
             disabled={busy || !s.has_preview}
             onClick={() => send("set_wallpaper")}
           >
-            设为壁纸
+            {t("设为壁纸")}
           </Button>
         </>
       )}
@@ -652,19 +662,31 @@ function App() {
             disabled={busy}
             onClick={() => send("refresh")}
           >
-            刷新
+            {t("刷新")}
           </ToolbarButton>
           <span className="grow" />
           {search("library_query", "change_page")}
           {select(
             "library_exclusion_filter",
-            ["全部图片", "仅显示已排除", "仅显示未排除"],
+            [t("全部图片"), t("仅显示已排除"), t("仅显示未排除")],
             "filter",
           )}
         </>
       )}
     </Toolbar>
   );
+  const c = s.library_counts;
+  const preview = s.preview_counts;
+  const zh = locale === "zh-CN";
+  const ja = locale === "ja-JP";
+  const images = (n: number) => zh ? n + " 张图片" : ja ? n + " 枚" : n + (n === 1 ? " image" : " images");
+  const librarySummary = !c ? "" : [
+    c.skipped || c.ready !== c.total
+      ? zh ? `${c.ready} / ${c.total} 张可用` : ja ? `${c.ready} / ${c.total} 枚使用可能` : `${c.ready} / ${c.total} available`
+      : zh ? `共 ${c.total} 张` : images(c.total),
+    c.matched ? `${c.start}–${c.end}` : "",
+    zh ? `匹配 ${c.matched} 张` : ja ? `${c.matched} 枚一致` : `Matches: ${c.matched}`,
+  ].filter(Boolean).join(" · ");
   let historyIndex = 0;
   return (
     <div className="shell">
@@ -673,7 +695,7 @@ function App() {
           selectedValue={page}
           onTabSelect={(_, d) => send("open_page", d.value)}
         >
-          {["画布", "图库", "历史", "设置", "关于"].map((x, j) => (
+          {[t("画布"), t("图库"), t("历史"), t("设置"), t("关于")].map((x, j) => (
             <Tab
               key={j}
               value={[0, 1, 4, 2, 3][j]}
@@ -714,20 +736,20 @@ function App() {
               ) : (
                 <div className="empty">
                   <ImageMultipleRegular fontSize={52} />
-                  <Title3>选择拼贴素材</Title3>
+                  <Title3>{t("选择拼贴素材")}</Title3>
                   <div className="row">
                     <Button
                       icon={<FolderAddRegular />}
                       appearance="primary"
                       onClick={() => send("add_folder")}
                     >
-                      添加文件夹
+                      {t("添加文件夹")}
                     </Button>
                     <Button
                       icon={<ImageAddRegular />}
                       onClick={() => send("add_files")}
                     >
-                      添加图片
+                      {t("添加图片")}
                     </Button>
                   </div>
                 </div>
@@ -745,13 +767,13 @@ function App() {
               {s.photos?.slice(0, galleryCapacity).map((p: Photo, j: number) => photo(p, j, "library"))}
             </div>
             <header className="pager">
-              <span className="grow" title={s.library_summary + "　" + s.library_range}>
-                {s.library_summary}　{s.library_range}
+              <span className="grow" title={librarySummary}>
+                {librarySummary}
               </span>
-              {button("上一页", "change_page", resizingGallery || !s.page, s.page - 1)}
+              {button(t("上一页"), "change_page", resizingGallery || !s.page, s.page - 1)}
               {(s.page || 0) + 1} / {s.pages || 1}
               {button(
-                "下一页",
+                t("下一页"),
                 "change_page",
                 resizingGallery || !(s.page + 1 < s.pages),
                 s.page + 1,
@@ -773,9 +795,9 @@ function App() {
                         children: (_, { children, ...motion }) => <MenuMotion {...motion}>{children}</MenuMotion>,
                       }}>
                         <MenuTrigger disableButtonEnhancement>
-                          <Button appearance="subtle" size="small" title="右键打开拼贴菜单">
+                          <Button appearance="subtle" size="small" title={t("右键打开拼贴菜单")}>
                             <Body1Strong>
-                              {new Date(group.generated_at * 1000).toLocaleString("zh-CN", { hour12: false })}
+                              {new Date(group.generated_at * 1000).toLocaleString(locale, { hour12: false })}
                             </Body1Strong>
                           </Button>
                         </MenuTrigger>
@@ -783,16 +805,18 @@ function App() {
                           <MenuList>
                             <MenuItem icon={<ArrowShuffleRegular />} disabled={busy}
                               onClick={() => send("replay_history", groupIndex)}>
-                              重新拼贴
+                              {t("重新拼贴")}
                             </MenuItem>
                           </MenuList>
                         </MenuPopover>
                       </Menu>
-                      <Caption1>{historySourceLabels[group.source]}</Caption1>
+                      <Caption1>{t(historySourceLabels[group.source])}</Caption1>
                       <Caption1>
                         {s.history_filtered
-                          ? `匹配 ${group.photos.length} / ${group.count} 张`
-                          : `${group.count} 张图片`}
+                          ? zh ? `匹配 ${group.photos.length} / ${group.count} 张`
+                            : ja ? `${group.photos.length} / ${group.count} 枚一致`
+                            : `Matches: ${group.photos.length} / ${group.count}`
+                          : images(group.count)}
                       </Caption1>
                     </header>
                     <div className="history-grid">
@@ -804,22 +828,22 @@ function App() {
               {!busy && !historyGroups.length && (
                 <div className="empty">
                   <ImageMultipleRegular fontSize={52} />
-                  <Title3>{s.history_filtered ? "未找到匹配的历史图片" : "暂无图片使用历史"}</Title3>
+                  <Title3>{s.history_filtered ? t("未找到匹配的历史图片") : t("暂无图片使用历史")}</Title3>
                 </div>
               )}
             </div>
             <header className="pager">
               <span className="grow">
                 {s.history_filtered
-                  ? `本页匹配 ${historyPhotoCount} 张`
+                  ? zh ? `本页匹配 ${historyPhotoCount} 张` : ja ? `このページで ${historyPhotoCount} 枚一致` : `Matches on this page: ${historyPhotoCount}`
                   : historyPhotoCount > 0
-                  ? `本页 ${historyPhotoCount} 张 · 按完整批次分页`
-                  : "按完整批次分页，每页约 24 张"}
+                  ? zh ? `本页 ${historyPhotoCount} 张 · 按完整批次分页` : ja ? `このページは ${historyPhotoCount} 枚 · グループ単位` : `${images(historyPhotoCount)} on this page · Whole groups`
+                  : t("按完整批次分页，每页约 24 张")}
               </span>
-              {button("上一页", "history_page", !(s.history_page > 0), (s.history_page || 0) - 1)}
+              {button(t("上一页"), "history_page", !(s.history_page > 0), (s.history_page || 0) - 1)}
               {(s.history_page || 0) + 1} / {s.history_pages || 1}
               {button(
-                "下一页",
+                t("下一页"),
                 "history_page",
                 !(s.history_page + 1 < s.history_pages),
                 (s.history_page || 0) + 1,
@@ -828,49 +852,49 @@ function App() {
           </section>
         )}
         {page < 2 && renderedPanel && (
-          <SidePanel
-            sources={renderedPanel === "来源"}
+          <SidePanel t={t}
+            sources={renderedPanel === "sources"}
             visible={!!visiblePanel}
             onExit={() => setLastPanel("")}
           >
             <div className="panelHeading">
               <Body1Strong id="panel-title">
-                {renderedPanel === "来源" ? "图片来源" : "布局与尺寸"}
+                {renderedPanel === "sources" ? t("图片来源") : t("布局与尺寸")}
               </Body1Strong>
-              <Button icon={<DismissRegular />} aria-label="关闭窗格" onClick={() => open("")} />
+              <Button icon={<DismissRegular />} aria-label={t("关闭窗格")} onClick={() => open("")} />
             </div>
             <div className="controls" key={renderedPanel}>
-              {renderedPanel === "来源" ? (
+              {renderedPanel === "sources" ? (
                 <>
-                  <Toolbar aria-label="添加与刷新" className="sourceTools">
-                    <ToolbarButton icon={<FolderAddRegular />} aria-label="添加文件夹" title="添加文件夹" disabled={busy} onClick={() => send("add_folder")}>
-                      <span className="sourceLabel">添加文件夹</span>
+                  <Toolbar aria-label={t("添加与刷新")} className="sourceTools">
+                    <ToolbarButton icon={<FolderAddRegular />} aria-label={t("添加文件夹")} title={t("添加文件夹")} disabled={busy} onClick={() => send("add_folder")}>
+                      <span className="sourceLabel">{t("添加文件夹")}</span>
                     </ToolbarButton>
-                    <ToolbarButton icon={<ImageAddRegular />} aria-label="添加图片" title="添加图片" disabled={busy} onClick={() => send("add_files")}>
-                      <span className="sourceLabel">添加图片</span>
+                    <ToolbarButton icon={<ImageAddRegular />} aria-label={t("添加图片")} title={t("添加图片")} disabled={busy} onClick={() => send("add_files")}>
+                      <span className="sourceLabel">{t("添加图片")}</span>
                     </ToolbarButton>
                     <ToolbarDivider />
-                    <ToolbarButton icon={<ArrowSyncRegular />} aria-label="刷新" title="刷新" disabled={busy} onClick={() => send("refresh")} />
+                    <ToolbarButton icon={<ArrowSyncRegular />} aria-label={t("刷新")} title={t("刷新")} disabled={busy} onClick={() => send("refresh")} />
                   </Toolbar>
-                  <ul className="sourceList" aria-label="图片来源">
-                    {!s.source_details?.length && <li>尚未添加来源</li>}
+                  <ul className="sourceList" aria-label={t("图片来源")}>
+                    {!s.source_details?.length && <li>{t("尚未添加来源")}</li>}
                     {s.source_details?.map((source: Source, index: number) => (
                       <li key={source.path} className={source.disabled ? "disabledSource" : ""}>
                         <Checkbox checked={!source.disabled} disabled={busy}
-                          aria-label={"启用 " + source.path} onChange={() => send("toggle_source", index)} />
+                          aria-label={t("启用 ") + source.path} onChange={() => send("toggle_source", index)} />
                         <SourcePath path={source.path} />
                         {source.folder && (
-                          <Tooltip relationship="label" content="包含子文件夹">
+                          <Tooltip relationship="label" content={t("包含子文件夹")}>
                             <ToggleButton appearance="subtle" disabled={busy}
                               checked={source.recursive} icon={<FolderListRegular />}
                               onClick={() => send("toggle_recursion", index)} />
                           </Tooltip>
                         )}
-                        <Tooltip relationship="label" content="打开">
+                        <Tooltip relationship="label" content={t("打开")}>
                           <Button appearance="subtle" disabled={busy} icon={<FolderOpenRegular />}
                             onClick={() => send("open_source", index)} />
                         </Tooltip>
-                        <Tooltip relationship="label" content="移除">
+                        <Tooltip relationship="label" content={t("移除")}>
                           <Button appearance="subtle" disabled={busy} icon={<DeleteRegular />}
                             onClick={() => send("remove_source", index)} />
                         </Tooltip>
@@ -880,40 +904,40 @@ function App() {
                 </>
               ) : (
                 <>
-                  <b>拼贴布局</b>
+                  <b>{t("拼贴布局")}</b>
                   {row(
-                    "拼贴张数",
+                    t("拼贴张数"),
                     <>
-                      {spin("minimum_count", 2, s.maximum_count)}至
+                      {spin("minimum_count", 2, s.maximum_count)}{t("至")}
                       {spin("maximum_count", s.minimum_count, 16)}
                     </>,
                   )}
-                  {row("单图概率 (%)", spin("single_probability", 0, 100))}
-                  <Caption1>0% 只拼贴，100% 只用匹配目标尺寸的单图。中间值找不到匹配单图时改用拼贴。</Caption1>
-                  {row("间距 (px)", spin("gap", 0, 32, 4))}
+                  {row(t("单图概率 (%)"), spin("single_probability", 0, 100))}
+                  <Caption1>{t("0% 只拼贴，100% 只用匹配目标尺寸的单图。中间值找不到匹配单图时改用拼贴。")}</Caption1>
+                  {row(t("间距 (px)"), spin("gap", 0, 32, 4))}
                   {row(
-                    "主体突出",
-                    select("emphasis", ["均衡", "适中", "突出"], "change_emphasis", false),
+                    t("主体突出"),
+                    select("emphasis", [t("均衡"), t("适中"), t("突出")], "change_emphasis", false),
                   )}
                   {row(
-                    "背景颜色",
+                    t("背景颜色"),
                     select(
                       "background_index",
-                      ["松墨", "暖白", "蓝灰"],
+                      [t("松墨"), t("暖白"), t("蓝灰")],
                       "change_background",
                       false,
                     ),
                   )}
-                  {toggle("裁剪填充", "crop", "change_crop_toggle")}
-                  <b>输出尺寸（像素）</b>
+                  {toggle(t("裁剪填充"), "crop", "change_crop_toggle")}
+                  <b>{t("输出尺寸（像素）")}</b>
                   <div className="row">
                     {field("output_width", "change_size")}×
                     {field("output_height", "change_size")}
                     <span className="grow" />
-                    {button("屏幕尺寸", "use_monitor_size")}
+                    {button(t("屏幕尺寸"), "use_monitor_size")}
                   </div>
                   {row(
-                    "保存格式",
+                    t("保存格式"),
                     select(
                       "format_index",
                       ["PNG", "JPEG", "WebP"],
@@ -927,23 +951,29 @@ function App() {
         )}
         {page === 2 && (
           <article className="settings">
-            <Title3>设置</Title3>
-            <h2>启动与关闭</h2>
+            <Title3>{t("设置")}</Title3>
+            <section className="settingGroup language">
+              <div className="settingLine">
+                <span className="grow">{t("语言")}</span>
+                {select("language", [t("跟随系统"), "简体中文", "English", "日本語"], "language_changed", false)}
+              </div>
+            </section>
+            <h2>{t("启动与关闭")}</h2>
             <section className="settingGroup">
               <div className="settingLine">
                 <PowerRegular />
-                {toggle("登录 Windows 后在系统托盘启动", "startup_enabled", "startup_changed")}
+                {toggle(t("登录 Windows 后在系统托盘启动"), "startup_enabled", "startup_changed")}
               </div>
               <div className="settingLine">
                 <WindowRegular />
-                <span className="grow">关闭窗口时</span>
-                {select("close_behavior", ["退出应用", "最小化到托盘"], "close_behavior_changed")}
+                <span className="grow">{t("关闭窗口时")}</span>
+                {select("close_behavior", [t("退出应用"), t("最小化到托盘")], "close_behavior_changed")}
               </div>
               <div className="settingLine">
                 <KeyboardRegular />
-                <span className="grow">唤起快捷键</span>
-                <Input ref={hotkeyInput} aria-label="唤起快捷键"
-                  value={recordingHotkey ? "请按下快捷键，Esc 取消" : (s.hotkey || "Ctrl+Shift+W")}
+                <span className="grow">{t("唤起快捷键")}</span>
+                <Input ref={hotkeyInput} aria-label={t("唤起快捷键")}
+                  value={recordingHotkey ? t("请按下快捷键，Esc 取消") : (s.hotkey || "Ctrl+Shift+W")}
                   readOnly onKeyDown={captureHotkey} />
                 <Button appearance={recordingHotkey ? "primary" : "secondary"}
                   onClick={() => {
@@ -952,43 +982,43 @@ function App() {
                     setRecordingHotkey(true);
                   }}
                   onKeyDown={captureHotkey}>
-                  {recordingHotkey ? "录制中" : "重设"}
+                  {recordingHotkey ? t("录制中") : t("重设")}
                 </Button>
                 <Button appearance="secondary" onClick={() => {
                   recordingModifiers.current.clear();
                   setRecordingHotkey(false);
                   send("hotkey_changed", "Ctrl+Shift+W");
-                }}>默认</Button>
+                }}>{t("默认")}</Button>
               </div>
             </section>
-            <h2>壁纸与输出</h2>
+            <h2>{t("壁纸与输出")}</h2>
             <section className="settingGroup">
               <div className="settingLine">
                 <TimerRegular />
-                {toggle("定时生成拼贴", "schedule_enabled")}
+                {toggle(t("定时生成拼贴"), "schedule_enabled")}
               </div>
               {s.schedule_enabled && (
                 <div className="settingChildren scheduleChildren">
                   <div className="row">
-                    <span className="grow">生成间隔</span>
-                    <SpinButton aria-label="生成间隔（分钟）" min={1} max={1440}
+                    <span className="grow">{t("生成间隔")}</span>
+                    <SpinButton aria-label={t("生成间隔（分钟）")} min={1} max={1440}
                       disabled={busy} value={Number(s.schedule_minutes)}
                       onChange={(_, d) => {
                         const n = d.value ?? Number(d.displayValue);
                         if (Number.isInteger(n) && n >= 1 && n <= 1440)
                           send("schedule_interval_changed", null, { schedule_minutes: String(n) });
                       }} />
-                    分钟
+                    {t("分钟")}
                   </div>
-                  {toggle("自动设为桌面壁纸", "schedule_apply")}
-                  {dir("schedule", "定时保存目录")}
+                  {toggle(t("自动设为桌面壁纸"), "schedule_apply")}
+                  {dir("schedule", t("定时保存目录"))}
                   <div className="row">
                     <span className="grow" role="status">
                       {!s.schedule_apply && !s.schedule_directory
-                        ? "请开启自动设置壁纸或选择保存目录。"
-                        : !s.source_details?.length && "请先添加图片来源。"}
+                        ? t("请开启自动设置壁纸或选择保存目录。")
+                        : !s.source_details?.length && t("请先添加图片来源。")}
                     </span>
-                    {button("立即执行", "run_schedule_now",
+                    {button(t("立即执行"), "run_schedule_now",
                       !s.source_details?.length || (!s.schedule_apply && !s.schedule_directory))}
                   </div>
                 </div>
@@ -998,32 +1028,33 @@ function App() {
               <summary className="settingLine">
                 <FolderOpenRegular />
                 <span className="grow">
-                  当前拼贴输出
+                  {t("当前拼贴输出")}
                   <Caption1 title={s.current_output_directory}>
-                    {s.current_output_directory || "选择目录，同步保存当前拼贴，可同时保存原图"}
+                    {s.current_output_directory || t("选择目录，同步保存当前拼贴，可同时保存原图")}
                   </Caption1>
                 </span>
                 <ChevronDownRegular />
               </summary>
               <div className="settingChildren">
-                {dir("current_output", "输出目录")}
-                {toggle("包含原图", "include_source_output")}
-                {row("输出方式", select("current_output_mode_index",
-                  ["复制", "硬链接"], "current_output_mode_changed"))}
+                {dir("current_output", t("输出目录"))}
+                {toggle(t("包含原图"), "include_source_output")}
+                {row(t("输出方式"), select("current_output_mode_index",
+                  [t("复制"), t("硬链接")], "current_output_mode_changed"))}
               </div>
             </details>
           </article>
         )}
         {page === 3 && (
           <article>
-            <h2>壁纸拼贴　{s.app_version}</h2>
+            <h2>{t("壁纸拼贴")}　{s.app_version}</h2>
             <div>
-              {s.update_status} {s.update_version}
+              {s.update_checking ? t("正在检查更新…") : s.update_status ||
+                (s.update_available ? t("发现新版本") + " " + s.update_version : s.update_checked ? t("已是最新版本") : "")}
             </div>
             <div className="row">
-              {button("检查更新", "check_update", s.update_checking)}
-              {s.update_available && button("查看新版", "open_release_page")}
-              {button("GitHub 仓库", "open_repository")}
+              {button(t("检查更新"), "check_update", s.update_checking)}
+              {s.update_available && button(t("查看新版"), "open_release_page")}
+              {button(t("GitHub 仓库"), "open_repository")}
             </div>
           </article>
         )}
@@ -1031,10 +1062,12 @@ function App() {
       <footer>
         {busy && <ProgressBar />}
         <div className="row">
-          <span className="grow">{s.status}</span>
+          <span className="grow" title={s.status}>{s.status}</span>
           {page === 0 && (
             <Caption1>
-              {s.preview_summary}　{s.resolution} px
+              {!!preview?.count && (zh ? `${preview.count} 张 · ${preview.portraits} 张竖图`
+                : ja ? `${preview.count} 枚 · 縦長 ${preview.portraits} 枚`
+                : `${images(preview.count)} · Portrait: ${preview.portraits}`)}　{s.resolution} px
             </Caption1>
           )}
           {s.reading && (
@@ -1044,7 +1077,7 @@ function App() {
               disabled={s.cancel_pending}
               onClick={() => send("cancel_read")}
             >
-              取消读取
+              {t("取消读取")}
             </Button>
           )}
         </div>

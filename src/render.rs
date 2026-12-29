@@ -180,10 +180,18 @@ impl Composition {
             }]
         } else {
             if !replay && options.single_probability == 100 {
-                return Err("没有匹配目标尺寸的单图，请添加图片或降低单图概率");
+                return Err(tr!(
+                    "没有匹配目标尺寸的单图，请添加图片或降低单图概率",
+                    "No matching single image. Add images or lower the single-image probability.",
+                    "サイズに合う画像がありません。画像を追加するか単独表示の確率を下げてください"
+                ));
             }
             if assets.len() < 2 {
-                return Err("拼贴至少需要 2 张可用图片");
+                return Err(tr!(
+                    "拼贴至少需要 2 张可用图片",
+                    "A collage needs at least 2 available images",
+                    "コラージュには使用可能な画像が 2 枚以上必要です"
+                ));
             }
             let count = layout::choose_count(
                 options.minimum_count,
@@ -202,7 +210,11 @@ impl Composition {
             )
         };
         if tiles.is_empty() {
-            return Err("无法匹配当前画布，请减少间距或图片数量");
+            return Err(tr!(
+                "无法匹配当前画布，请减少间距或图片数量",
+                "Images do not fit. Reduce spacing or image count.",
+                "キャンバスに収まりません。間隔または枚数を減らしてください"
+            ));
         }
         Ok(Self {
             options,
@@ -280,7 +292,12 @@ impl Composition {
             if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                 return Err(RenderError {
                     path: asset.path.clone(),
-                    message: "已停止读取图片".into(),
+                    message: tr!(
+                        "已停止读取图片",
+                        "Loading stopped",
+                        "読み込みを停止しました"
+                    )
+                    .into(),
                 });
             }
             let x = scale(rect.x);
@@ -300,8 +317,10 @@ impl Composition {
             }
             .map_err(|error| RenderError {
                 path: asset.path.clone(),
-                message: format!(
+                message: tr_format!(
                     "无法读取 {}：{error}",
+                    "Cannot read {}: {error}",
+                    "{} を読み込めません：{error}",
                     asset.path.file_name().unwrap_or_default().to_string_lossy()
                 ),
             })?;

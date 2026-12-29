@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[macro_use]
+mod i18n;
 mod catalog;
 mod current_output;
 mod layout;
@@ -206,6 +208,19 @@ impl Timer {
         }
     }
 }
+fn tray_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    tauri::menu::MenuBuilder::new(app)
+        .text(
+            "restore",
+            tr!(
+                "打开壁纸拼贴",
+                "Open Wallpaper Collage",
+                "壁紙コラージュを開く"
+            ),
+        )
+        .text("quit", tr!("退出", "Quit", "終了"))
+        .build()
+}
 struct View {
     app: tauri::AppHandle,
     #[cfg(windows)]
@@ -218,6 +233,20 @@ impl View {
         self.values.borrow_mut()[key] = v;
         self.dirty.borrow_mut().insert(key.to_owned());
     }
+    fn localize(&self, preference: i18n::Language) {
+        self.put("language", json!(preference as u8));
+        self.put("locale", json!(i18n::locale()));
+        let title = tr!("壁纸拼贴", "Wallpaper Collage", "壁紙コラージュ");
+        if let Some(w) = self.app.get_webview_window("main") {
+            let _ = w.set_title(title);
+        }
+        if let Some(t) = self.app.tray_by_id("tray") {
+            let _ = t.set_tooltip(Some(title));
+            if let Ok(menu) = tray_menu(&self.app) {
+                let _ = t.set_menu(Some(menu));
+            }
+        }
+    }
     fn window(&self) -> tauri::WebviewWindow {
         self.app.get_webview_window("main").unwrap()
     }
@@ -228,7 +257,7 @@ impl View {
         }
         let builder =
             tauri::WebviewWindowBuilder::new(&self.app, "main", tauri::WebviewUrl::default())
-                .title("壁纸拼贴")
+                .title(tr!("壁纸拼贴", "Wallpaper Collage", "壁紙コラージュ"))
                 .inner_size(1100., 740.)
                 .min_inner_size(850., 580.);
         #[cfg(windows)]
@@ -250,7 +279,14 @@ impl View {
             && let Some(placement) = window_placement::Placement::capture(&window)
             && let Err(error) = catalog::write_json(&self.window_placement_path, &placement)
         {
-            eprintln!("无法保存窗口位置和大小 · {error}");
+            eprintln!(
+                "{}",
+                tr_format!(
+                    "无法保存窗口位置和大小 · {error}",
+                    "Cannot save window placement · {error}",
+                    "ウィンドウ位置を保存できません · {error}"
+                )
+            );
         }
     }
     fn tray(&self, visible: bool) -> tauri::Result<()> {
@@ -289,12 +325,6 @@ impl View {
     fn set_has_assets(&self, v: bool) {
         self.put("has_assets", json!(v))
     }
-    fn set_library_summary(&self, v: String) {
-        self.put("library_summary", json!(v))
-    }
-    fn set_library_range(&self, v: String) {
-        self.put("library_range", json!(v))
-    }
     fn set_photos(&self, v: Vec<LibraryImage>) {
         self.put("photos", json!(v))
     }
@@ -319,9 +349,6 @@ impl View {
     }
     fn set_library_rows(&self, v: i32) {
         self.put("library_rows", json!(v))
-    }
-    fn set_preview_summary(&self, v: String) {
-        self.put("preview_summary", json!(v))
     }
     fn set_source_details(&self, v: Vec<SourceInfo>) {
         self.put("source_details", json!(v))
@@ -439,9 +466,6 @@ impl View {
     fn set_update_available(&self, v: bool) {
         self.put("update_available", json!(v))
     }
-    fn set_update_version(&self, v: String) {
-        self.put("update_version", json!(v))
-    }
     fn set_update_status(&self, v: String) {
         self.put("update_status", json!(v))
     }
@@ -471,17 +495,11 @@ fn main() {
         .manage(tx)
         .invoke_handler(tauri::generate_handler![action])
         .setup(move |app| {
-            use tauri::{
-                menu::MenuBuilder,
-                tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-            };
-            let menu = MenuBuilder::new(app)
-                .text("restore", "打开壁纸拼贴")
-                .text("quit", "退出")
-                .build()?;
+            use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+            let menu = tray_menu(app.handle())?;
             let tray = TrayIconBuilder::with_id("tray")
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("壁纸拼贴")
+                .tooltip(tr!("壁纸拼贴", "Wallpaper Collage", "壁紙コラージュ"))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|a, e| send(a, e.id().as_ref()))
@@ -539,13 +557,14 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
             Some(file),
             import_legacy_data(&data, platform::legacy_data_directories())
                 .err()
-                .map(|error| format!("无法导入旧设置 · {error}")),
+                .map(|error| (true, error.to_string())),
         ),
         Err(error) if error.raw_os_error() == Some(32) => return Ok(()),
-        Err(error) => (None, Some(format!("无法写入默认数据目录 · {error}"))),
+        Err(error) => (None, Some((false, error.to_string()))),
     };
     let mut settings: Settings =
         catalog::read_json(&data.join("settings.json")).unwrap_or_default();
+    i18n::apply(settings.language);
     settings.options = settings.options.sanitize();
     settings.schedule.minutes = settings.schedule.minutes.clamp(1, 1440);
     let (hotkey, hotkey_events) = platform::Hotkey::start(settings.hotkey.clone());
@@ -554,14 +573,27 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
         app: app_handle.clone(),
         #[cfg(windows)]
         window_placement_path: data.join("window-placement.json"),
-        values: RefCell::new(json!({"status":"就绪"})),
+        values: RefCell::new(json!({"status":tr!("就绪", "Ready", "準備完了")})),
         dirty: Default::default(),
     });
+    ui.localize(settings.language);
     ui.set_app_version(version::DISPLAY.into());
     ui.put("hotkey", json!(settings.hotkey.clone()));
     #[cfg(windows)]
-    if let Some(warning) = storage_warning {
-        ui.set_status(warning.into());
+    if let Some((importing, error)) = storage_warning {
+        ui.set_status(if importing {
+            tr_format!(
+                "无法导入旧设置 · {error}",
+                "Cannot import old settings · {error}",
+                "以前の設定を取り込めません · {error}"
+            )
+        } else {
+            tr_format!(
+                "无法写入默认数据目录 · {error}",
+                "Cannot write to default data folder · {error}",
+                "既定のデータフォルダーに書き込めません · {error}"
+            )
+        });
     }
     let starting_hidden = std::env::args_os().any(|arg| arg == "--tray");
     let (tasks, events, stop_reading) = worker::start(data, settings.clone());
@@ -689,12 +721,20 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                     "restore" => app.restore_window(),
                     "hotkey_recording_started" => {
                         if let Err(error) = hotkey.suspend() {
-                            ui.set_status(format!("无法开始录制快捷键：{error}"));
+                            ui.set_status(tr_format!(
+                                "无法开始录制快捷键：{error}",
+                                "Cannot record shortcut: {error}",
+                                "ショートカットを記録できません：{error}"
+                            ));
                         }
                     }
                     "hotkey_recording_cancelled" => {
                         if let Err(error) = hotkey.resume() {
-                            ui.set_status(format!("无法恢复快捷键：{error}"));
+                            ui.set_status(tr_format!(
+                                "无法恢复快捷键：{error}",
+                                "Cannot restore shortcut: {error}",
+                                "ショートカットを復元できません：{error}"
+                            ));
                         }
                     }
                     "hotkey_changed" => {
@@ -706,7 +746,11 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                                     app.save_preferences();
                                 }
                                 Err(error) => {
-                                    ui.set_status(format!("快捷键注册失败：{error}"));
+                                    ui.set_status(tr_format!(
+                                        "快捷键注册失败：{error}",
+                                        "Cannot register shortcut: {error}",
+                                        "ショートカットを登録できません：{error}"
+                                    ));
                                 }
                             }
                         }
@@ -730,8 +774,15 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                             let handle = ui.app.clone();
                             tauri::async_runtime::spawn_blocking(move || {
                                 let status = match platform::copy_image(&path) {
-                                    Ok(()) => "已复制图片".to_string(),
-                                    Err(error) => format!("复制图片失败：{error}"),
+                                    Ok(()) => {
+                                        tr!("已复制图片", "Image copied", "画像をコピーしました")
+                                            .to_string()
+                                    }
+                                    Err(error) => tr_format!(
+                                        "复制图片失败：{error}",
+                                        "Copy failed: {error}",
+                                        "コピーに失敗しました：{error}"
+                                    ),
                                 };
                                 let _ = handle.emit("state", json!({"status":status}));
                             });
@@ -858,7 +909,10 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                     "use_monitor_size" => app.use_monitor(),
                     "format_changed" => app.change_format(),
                     "save_wallpaper" => app.save(),
-                    "set_wallpaper" => app.dispatch(Task::Apply, "正在设置桌面壁纸…"),
+                    "set_wallpaper" => app.dispatch(
+                        Task::Apply,
+                        tr!("正在设置桌面壁纸…", "Setting wallpaper…", "壁紙を設定中…"),
+                    ),
                     "reveal_preview_photo" => {
                         let index = n;
                         app.reveal_photo(index)
@@ -866,6 +920,20 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                     "toggle_preview_photo" => {
                         let index = n;
                         app.toggle_preview(index)
+                    }
+                    "language_changed" => {
+                        let language = match n {
+                            0 => i18n::Language::Auto,
+                            1 => i18n::Language::Zh,
+                            2 => i18n::Language::En,
+                            3 => i18n::Language::Ja,
+                            _ => continue,
+                        };
+                        app.settings.borrow_mut().language = language;
+                        i18n::apply(language);
+                        ui.localize(language);
+                        ui.set_update_status(String::new());
+                        app.save_preferences();
                     }
                     "close_behavior_changed" => {
                         app.settings.borrow_mut().close_to_tray =
@@ -921,7 +989,11 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
             match event {
                 platform::HotkeyEvent::Triggered => app.restore_window(),
                 platform::HotkeyEvent::RegistrationFailed(error) => {
-                    ui.set_status(format!("快捷键注册失败：{error}"));
+                    ui.set_status(tr_format!(
+                        "快捷键注册失败：{error}",
+                        "Cannot register shortcut: {error}",
+                        "ショートカットを登録できません：{error}"
+                    ));
                 }
             }
         }
@@ -1025,7 +1097,14 @@ impl Controller {
         let reading = task.can_stop_reading();
         self.stop_reading.store(false, Ordering::Relaxed);
         if self.tasks.send(task).is_err() {
-            ui.set_status("图片处理线程已经停止".into());
+            ui.set_status(
+                tr!(
+                    "图片处理线程已经停止",
+                    "Image processing stopped",
+                    "画像処理が停止しました"
+                )
+                .into(),
+            );
             return;
         }
         ui.set_busy(true);
@@ -1048,7 +1127,7 @@ impl Controller {
         let ui = self.ui();
         if ui.get_reading() && !self.stop_reading.swap(true, Ordering::Relaxed) {
             ui.set_cancel_pending(true);
-            ui.set_status("正在停止读取…".into());
+            ui.set_status(tr!("正在停止读取…", "Stopping…", "読み込みを停止中…").into());
         }
     }
 
@@ -1076,9 +1155,9 @@ impl Controller {
                     }
                     self.show_sources();
                     if self.scheduled_in_progress.replace(false) {
-                        self.show_schedule_result(worker::READ_CANCELLED);
+                        self.show_schedule_result(worker::read_cancelled());
                     }
-                    ui.set_status(worker::READ_CANCELLED.into());
+                    ui.set_status(worker::read_cancelled().into());
                     ui.set_busy(false);
                 }
                 Ok(Event::Library {
@@ -1124,24 +1203,9 @@ impl Controller {
                     ui.set_page(page as i32);
                     ui.put("library_page_size", json!(page_size));
                     ui.set_pages(pages as i32);
-                    ui.set_library_range(if matched > 0 {
-                        let start = page * page_size;
-                        format!(
-                            "显示第 {}–{} 张 · 匹配 {matched} 张",
-                            start + 1,
-                            start + displayed
-                        )
-                        .into()
-                    } else {
-                        "匹配 0 张".into()
-                    });
                     ui.set_has_assets(ready > 0);
-                    let summary = if skipped > 0 || ready != total {
-                        format!("{ready} / {total} 张可用")
-                    } else {
-                        format!("共 {total} 张")
-                    };
-                    ui.set_library_summary(summary.into());
+                    let start = page * page_size;
+                    ui.put("library_counts", json!({ "start":start+1,"end":start+displayed,"matched":matched,"ready":ready,"total":total,"skipped":skipped }));
                 }
                 Ok(Event::History {
                     batches,
@@ -1213,11 +1277,10 @@ impl Controller {
                         ui.set_preview_aspect(options.width as f32 / options.height as f32);
                         let preview = image.map(encode).unwrap_or_default();
                         ui.set_preview(preview);
-                        ui.set_preview_summary(if count > 0 {
-                            format!("{count} 张 · {portraits} 张竖图").into()
-                        } else {
-                            "".into()
-                        });
+                        ui.put(
+                            "preview_counts",
+                            json!({ "count":count,"portraits":portraits }),
+                        );
                         self.preview_tiles.replace(tiles);
                         self.show_preview_menu();
                     }
@@ -1237,7 +1300,9 @@ impl Controller {
                     match result {
                         Err(error) => ui.set_status(error),
                         Ok(()) if !ui.get_busy() && self.pending_saves.get() == 0 => {
-                            ui.set_status("设置已保存".into());
+                            ui.set_status(
+                                tr!("设置已保存", "Settings saved", "設定を保存しました").into(),
+                            );
                         }
                         Ok(()) => {}
                     }
@@ -1259,7 +1324,14 @@ impl Controller {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.pending_saves.set(0);
-                    ui.set_status("图片处理线程已经停止".into());
+                    ui.set_status(
+                        tr!(
+                            "图片处理线程已经停止",
+                            "Image processing stopped",
+                            "画像処理が停止しました"
+                        )
+                        .into(),
+                    );
                     ui.set_busy(false);
                     self.output_pending.set(None);
                     break;
@@ -1314,7 +1386,14 @@ impl Controller {
 
     fn browse(self: &Rc<Self>, page: i32) {
         if let Some(browse) = self.browse_request(page) {
-            self.dispatch(Task::Browse(browse), "正在读取图片库…");
+            self.dispatch(
+                Task::Browse(browse),
+                tr!(
+                    "正在读取图片库…",
+                    "Loading library…",
+                    "ライブラリを読み込み中…"
+                ),
+            );
         }
     }
 
@@ -1334,7 +1413,7 @@ impl Controller {
                     page,
                     query: ui.get_history_query(),
                 },
-                "正在读取历史图片…",
+                tr!("正在读取历史图片…", "Loading history…", "履歴を読み込み中…"),
             );
         }
     }
@@ -1358,7 +1437,11 @@ impl Controller {
                 paths,
                 seed: self.next_seed(),
             },
-            "正在重新拼贴历史图片…",
+            tr!(
+                "正在重新拼贴历史图片…",
+                "Rebuilding collage from history…",
+                "履歴から再作成中…"
+            ),
         );
     }
 
@@ -1442,9 +1525,9 @@ impl Controller {
         let excluded = self.change_exclusion(path);
         self.show_preview_menu();
         self.store(if excluded {
-            "保存排除项…"
+            tr!("保存排除项…", "Saving exclusions…", "除外設定を保存中…")
         } else {
-            "保存恢复项…"
+            tr!("保存恢复项…", "Restoring images…", "除外の解除を保存中…")
         });
     }
 
@@ -1466,8 +1549,14 @@ impl Controller {
                 }
             })
         {
-            self.ui()
-                .set_status(format!("无法启动资源管理器操作：{error}").into());
+            self.ui().set_status(
+                tr_format!(
+                    "无法启动资源管理器操作：{error}",
+                    "Cannot start File Explorer operation: {error}",
+                    "エクスプローラーの操作を開始できません：{error}"
+                )
+                .into(),
+            );
         }
     }
 
@@ -1488,7 +1577,14 @@ impl Controller {
     fn save_preferences(self: &Rc<Self>) {
         let task = Task::SavePreferences(self.settings.borrow().clone());
         if self.tasks.send(task).is_err() {
-            self.ui().set_status("图片处理线程已经停止".into());
+            self.ui().set_status(
+                tr!(
+                    "图片处理线程已经停止",
+                    "Image processing stopped",
+                    "画像処理が停止しました"
+                )
+                .into(),
+            );
             return;
         }
         self.pending_saves.set(self.pending_saves.get() + 1);
@@ -1513,7 +1609,11 @@ impl Controller {
 
     fn show_schedule_result(&self, status: &str) {
         if let Some(t) = self.ui().app.tray_by_id("tray") {
-            let _ = t.set_tooltip(Some(format!("壁纸拼贴 · {status}")));
+            let _ = t.set_tooltip(Some(tr_format!(
+                "壁纸拼贴 · {status}",
+                "Wallpaper Collage · {status}",
+                "壁紙コラージュ · {status}"
+            )));
         }
     }
 
@@ -1586,8 +1686,19 @@ impl Controller {
             return;
         }
         if settings.sources.is_empty() || !settings.schedule.ready() {
-            self.show_schedule_result("请选择图片来源及输出方式");
-            self.ui().set_status("请选择图片来源及输出方式".into());
+            self.show_schedule_result(tr!(
+                "请选择图片来源及输出方式",
+                "Choose an image source and output method",
+                "画像ソースと出力方法を選択してください"
+            ));
+            self.ui().set_status(
+                tr!(
+                    "请选择图片来源及输出方式",
+                    "Choose an image source and output method",
+                    "画像ソースと出力方法を選択してください"
+                )
+                .into(),
+            );
         } else {
             self.scheduled_in_progress.set(true);
             self.loaded.set(true);
@@ -1598,7 +1709,11 @@ impl Controller {
                     preview: !self.hidden.get(),
                     browse: self.browse_request(self.ui().get_page()),
                 },
-                "正在定时生成壁纸…",
+                tr!(
+                    "正在定时生成壁纸…",
+                    "Generating scheduled wallpaper…",
+                    "壁紙を定期生成中…"
+                ),
             );
         }
         self.arm_schedule();
@@ -1633,7 +1748,7 @@ impl Controller {
         let ui = self.ui();
         ui.set_update_checking(true);
         if manual {
-            ui.set_update_status("正在检查更新…".into());
+            ui.set_update_status(String::new());
         }
         let sender = self.update_tasks.clone();
         let spawned = std::thread::Builder::new()
@@ -1642,7 +1757,15 @@ impl Controller {
                 let _ = sender.send(update::check());
             });
         if spawned.is_err() {
-            self.finish_update(Err("无法启动检查更新的线程".into()), manual);
+            self.finish_update(
+                Err(tr!(
+                    "无法启动检查更新的线程",
+                    "Cannot start update check",
+                    "更新の確認を開始できません"
+                )
+                .into()),
+                manual,
+            );
             return;
         }
         let weak = Rc::downgrade(self);
@@ -1658,7 +1781,12 @@ impl Controller {
         let result = match self.update_results.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("检查更新意外中断".into()),
+            Err(TryRecvError::Disconnected) => Err(tr!(
+                "检查更新意外中断",
+                "Update check interrupted",
+                "更新の確認が中断されました"
+            )
+            .into()),
         };
         self.update_poll.stop();
         self.finish_update(result, manual);
@@ -1678,6 +1806,7 @@ impl Controller {
                 return;
             }
         };
+        ui.put("update_checked", json!(true));
         let checked_at = now_seconds();
         self.settings.borrow_mut().last_update_check = Some(checked_at);
         let _ = self.tasks.send(Task::UpdateChecked(checked_at));
@@ -1685,19 +1814,26 @@ impl Controller {
         match latest.filter(|version| *version > current) {
             Some(version) => {
                 ui.set_update_available(true);
-                ui.set_update_version(format!("v{version}").into());
-                ui.set_update_status(format!("发现新版本 v{version}").into());
+                ui.put("update_version", json!(format!("v{version}")));
+                ui.set_update_status(String::new());
                 if manual {
-                    ui.set_status(format!("发现新版本 v{version}，已打开下载页面").into());
+                    ui.set_status(
+                        tr_format!(
+                            "发现新版本 v{version}，已打开下载页面",
+                            "Version {version} available. Download page opened.",
+                            "新しいバージョン {version} のダウンロードページを開きました"
+                        )
+                        .into(),
+                    );
                     self.open_release_page();
                 }
             }
             None => {
                 ui.set_update_available(false);
-                ui.set_update_version("".into());
-                ui.set_update_status("已是最新版本".into());
+                ui.put("update_version", json!(""));
+                ui.set_update_status(String::new());
                 if manual {
-                    ui.set_status("已是最新版本".into());
+                    ui.set_status(tr!("已是最新版本", "Up to date", "最新バージョンです").into());
                 }
             }
         }
@@ -1718,10 +1854,24 @@ impl Controller {
     fn update_startup(&self) {
         let ui = self.ui();
         match platform::set_startup(ui.get_startup_enabled()) {
-            Ok(()) => ui.set_status("开机启动设置已保存".into()),
+            Ok(()) => ui.set_status(
+                tr!(
+                    "开机启动设置已保存",
+                    "Startup settings saved",
+                    "起動設定を保存しました"
+                )
+                .into(),
+            ),
             Err(error) => {
                 ui.set_startup_enabled(platform::startup_enabled());
-                ui.set_status(format!("无法更新开机启动 · {error}").into());
+                ui.set_status(
+                    tr_format!(
+                        "无法更新开机启动 · {error}",
+                        "Cannot change startup settings · {error}",
+                        "起動設定を変更できません · {error}"
+                    )
+                    .into(),
+                );
             }
         }
     }
@@ -1797,7 +1947,10 @@ impl Controller {
 
     fn restore_preview(self: &Rc<Self>) {
         if self.loaded.get() {
-            self.dispatch(Task::Redraw, "正在恢复预览…");
+            self.dispatch(
+                Task::Redraw,
+                tr!("正在恢复预览…", "Restoring preview…", "プレビューを復元中…"),
+            );
         } else if !self.settings.borrow().sources.is_empty() {
             self.scan();
         }
@@ -1824,7 +1977,11 @@ impl Controller {
                 seed: self.seed.get(),
                 browse: self.browse_request(0),
             },
-            "正在读取图片来源…",
+            tr!(
+                "正在读取图片来源…",
+                "Loading sources…",
+                "画像ソースを読み込み中…"
+            ),
         );
     }
 
@@ -1836,7 +1993,11 @@ impl Controller {
                 browse: self.browse_request(self.ui().get_page()),
                 source,
             },
-            "正在生成预览…",
+            tr!(
+                "正在生成预览…",
+                "Generating preview…",
+                "プレビューを生成中…"
+            ),
         );
     }
 
@@ -1903,7 +2064,14 @@ impl Controller {
                     opts.height = height;
                 });
             }
-            _ => ui.set_status("请输入 320–8192 × 240–8192，且不超过 4000 万像素".into()),
+            _ => ui.set_status(
+                tr!(
+                    "请输入 320–8192 × 240–8192，且不超过 4000 万像素",
+                    "Enter 320–8192 × 240–8192, up to 40 megapixels",
+                    "320～8192 × 240～8192、4000 万画素以内で入力してください"
+                )
+                .into(),
+            ),
         }
     }
 
@@ -1915,9 +2083,14 @@ impl Controller {
                     opts.height = height;
                 });
             }
-            _ => self
-                .ui()
-                .set_status("无法应用主屏分辨率，请手动输入".into()),
+            _ => self.ui().set_status(
+                tr!(
+                    "无法应用主屏分辨率，请手动输入",
+                    "Cannot use primary display resolution. Enter it manually.",
+                    "メイン画面の解像度を取得できません。手動で入力してください"
+                )
+                .into(),
+            ),
         }
     }
 
@@ -1929,7 +2102,10 @@ impl Controller {
             _ => Format::Png,
         };
         let settings = settings.clone();
-        self.dispatch(Task::Store(settings), "正在保存设置…");
+        self.dispatch(
+            Task::Store(settings),
+            tr!("正在保存设置…", "Saving settings…", "設定を保存中…"),
+        );
     }
 
     #[cfg(windows)]
@@ -1937,7 +2113,11 @@ impl Controller {
         let ui = self.ui();
         let directory = rfd::FileDialog::new()
             .set_parent(&ui.window())
-            .set_title("选择壁纸自动保存文件夹")
+            .set_title(tr!(
+                "选择壁纸自动保存文件夹",
+                "Choose wallpaper auto-save folder",
+                "壁紙の自動保存先を選択"
+            ))
             .pick_folder();
         if let Some(directory) = directory {
             self.settings.borrow_mut().schedule.directory = Some(directory);
@@ -1947,8 +2127,14 @@ impl Controller {
 
     #[cfg(not(windows))]
     fn pick_schedule_directory(self: &Rc<Self>) {
-        self.ui()
-            .set_status("文件夹选择器仅在 Windows 上可用".into());
+        self.ui().set_status(
+            tr!(
+                "文件夹选择器仅在 Windows 上可用",
+                "Folder selection requires Windows",
+                "フォルダー選択は Windows 専用です"
+            )
+            .into(),
+        );
     }
 
     #[cfg(windows)]
@@ -1956,7 +2142,11 @@ impl Controller {
         let ui = self.ui();
         let directory = rfd::FileDialog::new()
             .set_parent(&ui.window())
-            .set_title("选择当前壁纸输出文件夹")
+            .set_title(tr!(
+                "选择当前壁纸输出文件夹",
+                "Choose current wallpaper output folder",
+                "現在の壁紙の出力先を選択"
+            ))
             .pick_folder();
         if let Some(directory) = directory {
             self.settings.borrow_mut().current_output.directory = Some(directory);
@@ -1966,8 +2156,14 @@ impl Controller {
 
     #[cfg(not(windows))]
     fn pick_current_output_directory(self: &Rc<Self>) {
-        self.ui()
-            .set_status("文件夹选择器仅在 Windows 上可用".into());
+        self.ui().set_status(
+            tr!(
+                "文件夹选择器仅在 Windows 上可用",
+                "Folder selection requires Windows",
+                "フォルダー選択は Windows 専用です"
+            )
+            .into(),
+        );
     }
 
     #[cfg(windows)]
@@ -1976,14 +2172,21 @@ impl Controller {
         let dialog = rfd::FileDialog::new().set_parent(&ui.window());
         let paths = if folder {
             dialog
-                .set_title("选择图片文件夹")
+                .set_title(tr!(
+                    "选择图片文件夹",
+                    "Choose image folder",
+                    "画像フォルダーを選択"
+                ))
                 .pick_folder()
                 .into_iter()
                 .collect()
         } else {
             dialog
-                .set_title("选择图片")
-                .add_filter("图片", &["jpg", "jpeg", "png", "webp", "bmp"])
+                .set_title(tr!("选择图片", "Choose images", "画像を選択"))
+                .add_filter(
+                    tr!("图片", "Images", "画像"),
+                    &["jpg", "jpeg", "png", "webp", "bmp"],
+                )
                 .pick_files()
                 .unwrap_or_default()
         };
@@ -2013,8 +2216,12 @@ impl Controller {
         };
         let Some(path) = rfd::FileDialog::new()
             .set_parent(&ui.window())
-            .set_title("导出拼贴壁纸")
-            .set_file_name(format!("壁纸拼贴.{extension}"))
+            .set_title(tr!("导出拼贴壁纸", "Export wallpaper", "壁紙を書き出す"))
+            .set_file_name(tr_format!(
+                "壁纸拼贴.{extension}",
+                "Wallpaper Collage.{extension}",
+                "壁紙コラージュ.{extension}"
+            ))
             .add_filter(format.name(), extensions)
             .save_file()
         else {
@@ -2029,19 +2236,47 @@ impl Controller {
                     .any(|candidate| ext.eq_ignore_ascii_case(candidate))
             })
         {
-            ui.set_status(format!("文件名应以 .{extension} 结尾").into());
+            ui.set_status(
+                tr_format!(
+                    "文件名应以 .{extension} 结尾",
+                    "File name must end in .{extension}",
+                    "ファイル名の末尾を .{extension} にしてください"
+                )
+                .into(),
+            );
             return;
         }
-        self.dispatch(Task::Export(path, format), "正在合成并导出壁纸…");
+        self.dispatch(
+            Task::Export(path, format),
+            tr!(
+                "正在合成并导出壁纸…",
+                "Composing and exporting wallpaper…",
+                "壁紙を合成して書き出し中…"
+            ),
+        );
     }
 
     #[cfg(not(windows))]
     fn choose_sources(self: &Rc<Self>, _folder: bool) {
-        self.ui().set_status("图片选择器仅在 Windows 上可用".into());
+        self.ui().set_status(
+            tr!(
+                "图片选择器仅在 Windows 上可用",
+                "Image selection requires Windows",
+                "画像選択は Windows 専用です"
+            )
+            .into(),
+        );
     }
 
     #[cfg(not(windows))]
     fn save(self: &Rc<Self>) {
-        self.ui().set_status("导出对话框仅在 Windows 上可用".into());
+        self.ui().set_status(
+            tr!(
+                "导出对话框仅在 Windows 上可用",
+                "Export dialog requires Windows",
+                "書き出しダイアログは Windows 専用です"
+            )
+            .into(),
+        );
     }
 }

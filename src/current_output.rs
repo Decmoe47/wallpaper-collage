@@ -137,7 +137,12 @@ pub fn publish(
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case("sources"))
     {
-        return Err(io::Error::other("sources 必须是目标文件夹内的实际目录").into());
+        return Err(io::Error::other(tr!(
+            "sources 必须是目标文件夹内的实际目录",
+            "sources must be a real folder inside the destination",
+            "sources は出力先の実フォルダーである必要があります"
+        ))
+        .into());
     }
     for (index, source) in sources.enumerate() {
         let source = source.as_ref();
@@ -176,7 +181,12 @@ fn install(
     if missing(path.symlink_metadata())?.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("{} 已存在", path.display()),
+            tr_format!(
+                "{} 已存在",
+                "{} already exists",
+                "{} は既に存在します",
+                path.display()
+            ),
         )
         .into());
     }
@@ -219,7 +229,12 @@ fn install(
 fn hard_link(original: &Path, path: &Path) -> io::Result<()> {
     fs::hard_link(original, path).map_err(|error| {
         let reason = if error.kind() == io::ErrorKind::CrossesDevices {
-            "原文件和链接须位于同一卷".into()
+            tr!(
+                "原文件和链接须位于同一卷",
+                "Hard links require the same volume",
+                "ハードリンクは同じボリュームに作成してください"
+            )
+            .into()
         } else {
             error.to_string()
         };

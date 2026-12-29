@@ -132,7 +132,11 @@ pub fn set_startup(enabled: bool) -> io::Result<()> {
         command.push("\" --tray");
         let value = wide(command);
         if value.len() > 260 {
-            return Err(io::Error::other("当前程序路径过长，无法注册开机启动"));
+            return Err(io::Error::other(tr!(
+                "当前程序路径过长，无法注册开机启动",
+                "App path too long for startup registration",
+                "パスが長すぎるため自動起動を登録できません"
+            )));
         }
         // The string includes its terminator and remains valid for the duration of the call.
         unsafe {
@@ -188,7 +192,14 @@ pub fn reveal(path: &Path) -> io::Result<()> {
         return result;
     }
     if !path.is_file() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "原图已移动或删除"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            tr!(
+                "原图已移动或删除",
+                "Original moved or deleted",
+                "元画像は移動または削除されました"
+            ),
+        ));
     }
     // Explorer quotes the path after the comma. No command interpreter is involved.
     let mut argument = OsString::from("/select,\"");
@@ -202,7 +213,13 @@ pub fn reveal(path: &Path) -> io::Result<()> {
         .raw_arg(argument)
         .spawn()
         .map(|_| ())
-        .map_err(|error| io::Error::other(format!("无法打开资源管理器：{error}")))
+        .map_err(|error| {
+            io::Error::other(tr_format!(
+                "无法打开资源管理器：{error}",
+                "Cannot open File Explorer: {error}",
+                "エクスプローラーを開けません：{error}"
+            ))
+        })
 }
 
 #[cfg(windows)]
@@ -219,8 +236,10 @@ fn reveal_with_shell(name: &[u16], directory: bool) -> io::Result<()> {
         )
     };
     if initialized < 0 {
-        return Err(io::Error::other(format!(
-            "无法初始化资源管理器操作（0x{initialized:08X}）"
+        return Err(io::Error::other(tr_format!(
+            "无法初始化资源管理器操作（0x{initialized:08X}）",
+            "Cannot initialize File Explorer (0x{initialized:08X})",
+            "エクスプローラーを初期化できません（0x{initialized:08X}）"
         )));
     }
     let result = if directory {
@@ -253,7 +272,11 @@ fn open_explorer_directory(name: &[u16]) -> io::Result<()> {
         Ok(())
     } else {
         let error = io::Error::last_os_error();
-        Err(io::Error::other(format!("无法打开资源管理器：{error}")))
+        Err(io::Error::other(tr_format!(
+            "无法打开资源管理器：{error}",
+            "Cannot open File Explorer: {error}",
+            "エクスプローラーを開けません：{error}"
+        )))
     }
 }
 
@@ -266,7 +289,11 @@ fn select_explorer_file(name: &[u16]) -> io::Result<()> {
     let mut item = null_mut();
     let parsed = unsafe { SHParseDisplayName(name.as_ptr(), null_mut(), &mut item, 0, null_mut()) };
     if parsed < 0 || item.is_null() {
-        return Err(io::Error::other("无法解析原图路径"));
+        return Err(io::Error::other(tr!(
+            "无法解析原图路径",
+            "Cannot resolve original path",
+            "元画像のパスを解決できません"
+        )));
     }
     // Zero child IDs tells Explorer to open the parent and select this item.
     let selected = unsafe { SHOpenFolderAndSelectItems(item, 0, null(), 0) };
@@ -274,7 +301,11 @@ fn select_explorer_file(name: &[u16]) -> io::Result<()> {
     if selected >= 0 {
         Ok(())
     } else {
-        Err(io::Error::other("无法在资源管理器中选中原图"))
+        Err(io::Error::other(tr!(
+            "无法在资源管理器中选中原图",
+            "Cannot select original in File Explorer",
+            "エクスプローラーで元画像を選択できません"
+        )))
     }
 }
 
@@ -303,8 +334,10 @@ pub fn open_url(url: &str) -> io::Result<()> {
     if result > 32 {
         Ok(())
     } else {
-        Err(io::Error::other(format!(
-            "无法在浏览器中打开下载页面（错误 {result}）"
+        Err(io::Error::other(tr_format!(
+            "无法在浏览器中打开下载页面（错误 {result}）",
+            "Cannot open download page in browser (error {result})",
+            "ブラウザーでダウンロードページを開けません（エラー {result}）"
         )))
     }
 }
@@ -361,8 +394,10 @@ impl Hotkey {
             let initial_result = register_initial(&initial);
             let mut current = initial_result.as_ref().ok().map(|_| initial);
             if let Err(error) = initial_result {
-                let _ = trigger_tx.send(HotkeyEvent::RegistrationFailed(format!(
-                    "启动快捷键注册失败：{error}"
+                let _ = trigger_tx.send(HotkeyEvent::RegistrationFailed(tr_format!(
+                    "启动快捷键注册失败：{error}",
+                    "Cannot register shortcut at startup: {error}",
+                    "起動時にショートカットを登録できません：{error}"
                 )));
             }
             let mut suspended = false;
@@ -382,9 +417,9 @@ impl Hotkey {
                                     let _ = reply.send(Ok(()));
                                 }
                                 Err(error) => {
-                                    let restore_error = previous.as_deref().and_then(|old| {
-                                        register_initial(old).err()
-                                    });
+                                    let restore_error = previous
+                                        .as_deref()
+                                        .and_then(|old| register_initial(old).err());
                                     current = if restore_error.is_none() {
                                         previous
                                     } else {
@@ -392,8 +427,10 @@ impl Hotkey {
                                     };
                                     suspended = false;
                                     let message = match restore_error {
-                                        Some(restore_error) => format!(
-                                            "{error}；恢复原快捷键也失败：{restore_error}"
+                                        Some(restore_error) => tr_format!(
+                                            "{error}；恢复原快捷键也失败：{restore_error}",
+                                            "{error}. Cannot restore previous shortcut: {restore_error}",
+                                            "{error}。以前のショートカットも復元できません：{restore_error}"
                                         ),
                                         None => error.to_string(),
                                     };
@@ -411,13 +448,15 @@ impl Hotkey {
                         }
                         HotkeyCommand::Resume(reply) => {
                             if suspended {
-                                let result = current
-                                    .as_deref()
-                                    .map(register_initial)
-                                    .unwrap_or(Ok(()));
+                                let result =
+                                    current.as_deref().map(register_initial).unwrap_or(Ok(()));
                                 suspended = result.is_err();
                                 if let Err(error) = result {
-                                    let message = format!("恢复快捷键失败：{error}");
+                                    let message = tr_format!(
+                                        "恢复快捷键失败：{error}",
+                                        "Shortcut restore failed: {error}",
+                                        "ショートカットの復元に失敗しました：{error}"
+                                    );
                                     let _ = trigger_tx
                                         .send(HotkeyEvent::RegistrationFailed(message.clone()));
                                     let _ = reply.send(Err(message));
@@ -444,30 +483,66 @@ impl Hotkey {
         let (reply, result) = mpsc::channel();
         self.commands
             .send(HotkeyCommand::Set(value, reply))
-            .map_err(|_| "快捷键线程已停止".to_owned())?;
-        result
-            .recv()
-            .map_err(|_| "快捷键线程已停止".to_owned())?
+            .map_err(|_| {
+                tr!(
+                    "快捷键线程已停止",
+                    "Shortcut thread stopped",
+                    "ショートカットの処理が停止しました"
+                )
+                .to_owned()
+            })?;
+        result.recv().map_err(|_| {
+            tr!(
+                "快捷键线程已停止",
+                "Shortcut thread stopped",
+                "ショートカットの処理が停止しました"
+            )
+            .to_owned()
+        })?
     }
 
     pub fn suspend(&self) -> Result<(), String> {
         let (reply, result) = mpsc::channel();
         self.commands
             .send(HotkeyCommand::Suspend(reply))
-            .map_err(|_| "快捷键线程已停止".to_owned())?;
-        result
-            .recv()
-            .map_err(|_| "快捷键线程已停止".to_owned())
+            .map_err(|_| {
+                tr!(
+                    "快捷键线程已停止",
+                    "Shortcut thread stopped",
+                    "ショートカットの処理が停止しました"
+                )
+                .to_owned()
+            })?;
+        result.recv().map_err(|_| {
+            tr!(
+                "快捷键线程已停止",
+                "Shortcut thread stopped",
+                "ショートカットの処理が停止しました"
+            )
+            .to_owned()
+        })
     }
 
     pub fn resume(&self) -> Result<(), String> {
         let (reply, result) = mpsc::channel();
         self.commands
             .send(HotkeyCommand::Resume(reply))
-            .map_err(|_| "快捷键线程已停止".to_owned())?;
-        result
-            .recv()
-            .map_err(|_| "快捷键线程已停止".to_owned())?
+            .map_err(|_| {
+                tr!(
+                    "快捷键线程已停止",
+                    "Shortcut thread stopped",
+                    "ショートカットの処理が停止しました"
+                )
+                .to_owned()
+            })?;
+        result.recv().map_err(|_| {
+            tr!(
+                "快捷键线程已停止",
+                "Shortcut thread stopped",
+                "ショートカットの処理が停止しました"
+            )
+            .to_owned()
+        })?
     }
 }
 
@@ -517,8 +592,16 @@ fn pump_hotkey(trigger: &Sender<HotkeyEvent>) {
 #[cfg(windows)]
 fn register_hotkey(value: &str) -> io::Result<()> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
-    let (modifiers, key) = parse_hotkey(value)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "快捷键格式无效"))?;
+    let (modifiers, key) = parse_hotkey(value).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!(
+                "快捷键格式无效",
+                "Invalid shortcut format",
+                "ショートカットの形式が無効です"
+            ),
+        )
+    })?;
     let registered = unsafe { RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, modifiers, key) };
     if registered != 0 {
         Ok(())
@@ -562,7 +645,10 @@ mod hotkey_tests {
 
     #[test]
     fn parses_default_and_custom_function_keys() {
-        assert_eq!(parse_hotkey("Ctrl+Shift+W"), Some((0x0002 | 0x0004, b'W' as u32)));
+        assert_eq!(
+            parse_hotkey("Ctrl+Shift+W"),
+            Some((0x0002 | 0x0004, b'W' as u32))
+        );
         for number in 1..=12 {
             assert_eq!(
                 parse_hotkey(&format!("F{number}")),
@@ -620,7 +706,11 @@ pub fn primary_resolution() -> Option<(u32, u32)> {
 
 #[cfg(not(windows))]
 pub fn apply_wallpaper(_path: &Path) -> io::Result<()> {
-    Err(io::Error::other("仅 Windows 支持设置桌面壁纸"))
+    Err(io::Error::other(tr!(
+        "仅 Windows 支持设置桌面壁纸",
+        "Setting wallpaper requires Windows",
+        "壁紙設定は Windows 専用です"
+    )))
 }
 
 #[cfg(not(windows))]
@@ -630,20 +720,36 @@ pub fn startup_enabled() -> bool {
 
 #[cfg(not(windows))]
 pub fn set_startup(_enabled: bool) -> io::Result<()> {
-    Err(io::Error::other("仅 Windows 支持开机启动"))
+    Err(io::Error::other(tr!(
+        "仅 Windows 支持开机启动",
+        "Automatic startup requires Windows",
+        "自動起動は Windows 専用です"
+    )))
 }
 
 #[cfg(not(windows))]
 pub fn reveal(_path: &Path) -> io::Result<()> {
-    Err(io::Error::other("仅 Windows 支持资源管理器定位"))
+    Err(io::Error::other(tr!(
+        "仅 Windows 支持资源管理器定位",
+        "Locating files requires Windows",
+        "ファイルの場所の表示は Windows 専用です"
+    )))
 }
 
 #[cfg(not(windows))]
 pub fn copy_image(_path: &Path) -> io::Result<()> {
-    Err(io::Error::other("仅 Windows 支持复制图片"))
+    Err(io::Error::other(tr!(
+        "仅 Windows 支持复制图片",
+        "Copying images requires Windows",
+        "画像コピーは Windows 専用です"
+    )))
 }
 
 #[cfg(not(windows))]
 pub fn open_url(_url: &str) -> io::Result<()> {
-    Err(io::Error::other("仅 Windows 支持打开下载页面"))
+    Err(io::Error::other(tr!(
+        "仅 Windows 支持打开下载页面",
+        "Opening downloads requires Windows",
+        "ダウンロードページの表示は Windows 専用です"
+    )))
 }

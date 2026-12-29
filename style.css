@@ -107,6 +107,9 @@ aside {
   gap: 6px;
   overflow: auto;
 }
+.controls .row > .grow {
+  white-space: normal;
+}
 .controls > * {
   flex-shrink: 0;
 }
@@ -175,7 +178,7 @@ aside {
   min-width: 108px;
 }
 .shell > .fui-Toolbar .fui-Dropdown {
-  width: 148px;
+  width: 168px;
 }
 .controls > b:not(:first-child) {
   border-top: 1px solid var(--colorNeutralStroke2);
@@ -447,8 +450,11 @@ article > * {
 .settingChildren > .fui-Switch {
   width: 100%;
 }
+.settingGroup.language {
+  margin-top: 16px;
+}
 .settingGroup .fui-Dropdown {
-  width: 156px;
+  width: 184px;
 }
 .settingGroup .fui-Caption1 {
   display: block;

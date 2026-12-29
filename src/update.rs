@@ -14,9 +14,7 @@ pub struct Version {
 impl Version {
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        let text = text
-            .strip_prefix(['v', 'V'])
-            .unwrap_or(text);
+        let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
         let base: String = text
             .chars()
             .take_while(|unit| unit.is_ascii_digit() || *unit == '.')
@@ -48,9 +46,13 @@ pub fn check() -> Result<Option<Version>, String> {
     let Some(tag) = tag_of(&url) else {
         return Ok(None);
     };
-    Version::parse(&tag)
-        .map(Some)
-        .ok_or_else(|| format!("无法识别发布版本 {tag}"))
+    Version::parse(&tag).map(Some).ok_or_else(|| {
+        tr_format!(
+            "无法识别发布版本 {tag}",
+            "Unrecognized release version {tag}",
+            "バージョン {tag} を認識できません"
+        )
+    })
 }
 
 fn tag_of(location: &str) -> Option<String> {
@@ -71,7 +73,12 @@ fn final_url() -> Result<Option<String>, String> {
 
 #[cfg(not(windows))]
 fn final_url() -> Result<Option<String>, String> {
-    Err("检查更新仅支持 Windows".to_owned())
+    Err(tr!(
+        "检查更新仅支持 Windows",
+        "Update checks require Windows",
+        "更新確認は Windows 専用です"
+    )
+    .to_owned())
 }
 
 #[cfg(windows)]
@@ -126,20 +133,22 @@ mod winhttp {
             )
         });
         if session.0.is_null() {
-            return Err(failed("无法初始化网络会话"));
+            return Err(failed(tr!(
+                "无法初始化网络会话",
+                "Cannot initialize network session",
+                "ネットワークセッションを初期化できません"
+            )));
         }
         unsafe {
-            WinHttpSetTimeouts(
-                session.0,
-                TIMEOUT_MS,
-                TIMEOUT_MS,
-                TIMEOUT_MS,
-                TIMEOUT_MS,
-            );
+            WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
         }
         let connect = Handle(unsafe { WinHttpConnect(session.0, host.as_ptr(), 443, 0) });
         if connect.0.is_null() {
-            return Err(failed("无法连接 GitHub"));
+            return Err(failed(tr!(
+                "无法连接 GitHub",
+                "Cannot connect to GitHub",
+                "GitHub に接続できません"
+            )));
         }
         let request = Handle(unsafe {
             WinHttpOpenRequest(
@@ -153,22 +162,43 @@ mod winhttp {
             )
         });
         if request.0.is_null() {
-            return Err(failed("无法创建更新请求"));
+            return Err(failed(tr!(
+                "无法创建更新请求",
+                "Cannot create update request",
+                "更新リクエストを作成できません"
+            )));
         }
         if unsafe { WinHttpSendRequest(request.0, ptr::null(), 0, ptr::null(), 0, 0, 0) } == 0 {
-            return Err(failed("无法发送更新请求"));
+            return Err(failed(tr!(
+                "无法发送更新请求",
+                "Cannot send update request",
+                "更新リクエストを送信できません"
+            )));
         }
         if unsafe { WinHttpReceiveResponse(request.0, ptr::null_mut()) } == 0 {
-            return Err(failed("未能收到 GitHub 的响应"));
+            return Err(failed(tr!(
+                "未能收到 GitHub 的响应",
+                "No response from GitHub",
+                "GitHub から応答がありません"
+            )));
         }
         let status = status_of(request.0)?;
         if !(200..300).contains(&status) {
-            return Err(format!("GitHub 返回了 HTTP {status}"));
+            return Err(tr_format!(
+                "GitHub 返回了 HTTP {status}",
+                "GitHub returned HTTP {status}",
+                "GitHub が HTTP {status} を返しました"
+            ));
         }
         // `/releases/latest` 会跳到 `/releases/tag/<tag>`，跳转后的地址才是最终版本。
-        url_of(request.0)
-            .map(Some)
-            .ok_or_else(|| "无法读取更新请求的最终地址".to_owned())
+        url_of(request.0).map(Some).ok_or_else(|| {
+            tr!(
+                "无法读取更新请求的最终地址",
+                "Cannot read final update URL",
+                "更新先の最終 URL を取得できません"
+            )
+            .to_owned()
+        })
     }
 
     fn status_of(request: *mut c_void) -> Result<u32, String> {
@@ -185,7 +215,11 @@ mod winhttp {
             )
         };
         if sent == 0 {
-            return Err(failed("无法读取响应状态"));
+            return Err(failed(tr!(
+                "无法读取响应状态",
+                "Cannot read response status",
+                "応答ステータスを取得できません"
+            )));
         }
         Ok(status)
     }
@@ -281,7 +315,11 @@ mod winhttp {
 
     fn failed(action: &str) -> String {
         let code = unsafe { GetLastError() };
-        format!("{action}（错误 {code}）")
+        tr_format!(
+            "{action}（错误 {code}）",
+            "{action} (error {code})",
+            "{action}（エラー {code}）"
+        )
     }
 }
 
@@ -291,8 +329,14 @@ mod tests {
 
     #[test]
     fn parses_release_tags() {
-        assert_eq!(Version::parse("v1.2.3"), Some(Version::parse("1.2.3").unwrap()));
-        assert_eq!(Version::parse(" V10.0.9 "), Some(Version::parse("10.0.9").unwrap()));
+        assert_eq!(
+            Version::parse("v1.2.3"),
+            Some(Version::parse("1.2.3").unwrap())
+        );
+        assert_eq!(
+            Version::parse(" V10.0.9 "),
+            Some(Version::parse("10.0.9").unwrap())
+        );
         assert_eq!(Version::parse("0.1"), None);
         assert_eq!(Version::parse("0.1.0.4"), None);
     }
@@ -320,6 +364,9 @@ mod tests {
             tag_of("https://github.com/Decmoe47/wallpaper-collage/releases/tag/v0.1.0?x=1"),
             Some("v0.1.0".to_owned())
         );
-        assert_eq!(tag_of("https://github.com/Decmoe47/wallpaper-collage/releases"), None);
+        assert_eq!(
+            tag_of("https://github.com/Decmoe47/wallpaper-collage/releases"),
+            None
+        );
     }
 }
