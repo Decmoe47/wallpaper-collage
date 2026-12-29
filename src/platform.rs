@@ -612,6 +612,7 @@ fn register_hotkey(value: &str) -> io::Result<()> {
 
 #[cfg(windows)]
 fn parse_hotkey(value: &str) -> Option<(u32, u32)> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     let mut modifiers = 0;
     let mut key = None;
     for part in value
@@ -624,7 +625,27 @@ fn parse_hotkey(value: &str) -> Option<(u32, u32)> {
             "ALT" => modifiers |= 0x0001,
             "SHIFT" => modifiers |= 0x0004,
             "WIN" | "WINDOWS" => modifiers |= 0x0008,
-            value if value.len() == 1 => key = value.bytes().next().map(u32::from),
+            "`" => key = Some(u32::from(VK_OEM_3)),
+            "-" => key = Some(u32::from(VK_OEM_MINUS)),
+            "=" => key = Some(u32::from(VK_OEM_PLUS)),
+            "[" => key = Some(u32::from(VK_OEM_4)),
+            "]" => key = Some(u32::from(VK_OEM_6)),
+            "\\" => key = Some(u32::from(VK_OEM_5)),
+            ";" => key = Some(u32::from(VK_OEM_1)),
+            "'" => key = Some(u32::from(VK_OEM_7)),
+            "," => key = Some(u32::from(VK_OEM_COMMA)),
+            "." => key = Some(u32::from(VK_OEM_PERIOD)),
+            "/" => key = Some(u32::from(VK_OEM_2)),
+            "INTLBACKSLASH" => key = Some(u32::from(VK_OEM_102)),
+            "HOME" => key = Some(u32::from(VK_HOME)),
+            "END" => key = Some(u32::from(VK_END)),
+            "PGUP" => key = Some(u32::from(VK_PRIOR)),
+            "PGDN" => key = Some(u32::from(VK_NEXT)),
+            "PAUSE" => key = Some(u32::from(VK_PAUSE)),
+            "SCRLK" => key = Some(u32::from(VK_SCROLL)),
+            value if value.len() == 1 && value.as_bytes()[0].is_ascii_alphanumeric() => {
+                key = Some(u32::from(value.as_bytes()[0]));
+            }
             value if value.starts_with('F') => {
                 let number = value[1..].parse::<u32>().ok()?;
                 if (1..=12).contains(&number) {
@@ -634,14 +655,55 @@ fn parse_hotkey(value: &str) -> Option<(u32, u32)> {
             _ => return None,
         }
     }
-    let key = key?;
-    let is_function_key = (0x70..=0x7b).contains(&key);
-    (modifiers != 0 || is_function_key).then_some((modifiers, key))
+    // Windows reports Ctrl+Pause as Break.
+    let key = match key? {
+        k if k == u32::from(VK_PAUSE) && modifiers & MOD_CONTROL != 0 => u32::from(VK_CANCEL),
+        k => k,
+    };
+    let standalone = matches!(
+        key as u16,
+        VK_F1..=VK_F12 | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_PAUSE | VK_SCROLL
+    );
+    (modifiers != 0 || standalone).then_some((modifiers, key))
 }
 
 #[cfg(all(test, windows))]
 mod hotkey_tests {
     use super::parse_hotkey;
+
+    #[test]
+    fn parses_special_hotkeys() {
+        for (name, vk) in [
+            (";", 0xba),
+            ("=", 0xbb),
+            (",", 0xbc),
+            ("-", 0xbd),
+            (".", 0xbe),
+            ("/", 0xbf),
+            ("`", 0xc0),
+            ("[", 0xdb),
+            ("\\", 0xdc),
+            ("]", 0xdd),
+            ("'", 0xde),
+            ("IntlBackslash", 0xe2),
+            ("Home", 0x24),
+            ("End", 0x23),
+            ("PgUp", 0x21),
+            ("PgDn", 0x22),
+            ("Pause", 0x03),
+            ("ScrLk", 0x91),
+        ] {
+            assert_eq!(parse_hotkey(&format!("Ctrl+{name}")), Some((2, vk)));
+            assert_eq!(parse_hotkey(&format!("Ctrl+Shift+{name}")), Some((6, vk)));
+            let standalone = match name {
+                "Pause" => Some((0, 0x13)),
+                "Home" | "End" | "PgUp" | "PgDn" | "ScrLk" => Some((0, vk)),
+                _ => None,
+            };
+            assert_eq!(parse_hotkey(name), standalone);
+        }
+        assert_eq!(parse_hotkey("Alt+Pause"), Some((1, 0x13)));
+    }
 
     #[test]
     fn parses_default_and_custom_function_keys() {

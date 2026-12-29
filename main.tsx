@@ -74,6 +74,29 @@ type Photo = {
   tall: number;
 };
 type Source = { path: string; disabled: boolean; folder: boolean; recursive: boolean };
+// Store the base key so Shift never introduces a second "+" separator.
+const specialHotkeys = new Map<string, string>([
+  ["Backquote", "`"],
+  ["Minus", "-"],
+  ["Equal", "="],
+  ["BracketLeft", "["],
+  ["BracketRight", "]"],
+  ["Backslash", "\\"],
+  ["Semicolon", ";"],
+  ["Quote", "'"],
+  ["Comma", ","],
+  ["Period", "."],
+  ["Slash", "/"],
+  ["IntlBackslash", "IntlBackslash"],
+  ["Home", "Home"],
+  ["End", "End"],
+  ["PageUp", "PgUp"],
+  ["PageDown", "PgDn"],
+  ["Pause", "Pause"],
+  ["ScrollLock", "ScrLk"],
+  ["Cancel", "Pause"],
+]);
+
 const historySourceLabels = {
   manual: "手动重新拼贴",
   scheduled: "定时自动生成",
@@ -299,11 +322,12 @@ function App() {
       recordingModifiers.current.add(modifier);
       return;
     }
-    const key = event.code?.match(/^Key([A-Z])$/)?.[1]
+    const special = specialHotkeys.get(event.code || "") ?? specialHotkeys.get(event.key);
+    const key = special ?? event.code?.match(/^Key([A-Z])$/)?.[1]
       ?? event.code?.match(/^Digit([0-9])$/)?.[1]
       ?? (event.key.length === 1 ? event.key.toUpperCase() : event.key);
     const isFunctionKey = /^F(?:[1-9]|1[0-2])$/.test(key);
-    if (!/^[A-Z0-9]$/.test(key) && !isFunctionKey) return;
+    if (!special && !/^[A-Z0-9]$/.test(key) && !isFunctionKey) return;
     const modifiers = [
       (event.ctrlKey || event.getModifierState?.("Control")) && "Ctrl",
       (event.altKey || event.getModifierState?.("Alt")) && "Alt",
@@ -311,7 +335,8 @@ function App() {
       (event.metaKey || event.getModifierState?.("Meta")) && "Win",
       ...recordingModifiers.current,
     ].filter((value, index, values) => value && values.indexOf(value) === index);
-    if (!modifiers.length && !isFunctionKey) return;
+    const standalone = isFunctionKey || ["Home", "End", "PgUp", "PgDn", "Pause", "ScrLk"].includes(key);
+    if (!modifiers.length && !standalone) return;
     send("hotkey_changed", [...modifiers, key].join("+"));
     recordingModifiers.current.clear();
     setRecordingHotkey(false);
