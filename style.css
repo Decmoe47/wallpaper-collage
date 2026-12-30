@@ -219,7 +219,7 @@ small {
   background: transparent;
   border: none;
 }
-.tile:hover {
+.tile:not(.missing):hover {
   outline: 2px solid white;
   outline-offset: -3px;
 }
@@ -245,7 +245,21 @@ small {
   padding: 6px;
   cursor: pointer;
 }
-.photo:hover {
+.photo.missing, .tile.missing {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--colorNeutralBackground3, #eee);
+  color: var(--colorNeutralForeground2, #555);
+  cursor: default;
+}
+.missing > span:first-child {
+  display: grid;
+  place-items: center;
+  flex: 1;
+  text-align: center;
+}
+.photo:not(.missing):hover {
   border-color: #246e5b;
 }
 .photo img {

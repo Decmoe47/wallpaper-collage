@@ -158,6 +158,7 @@ struct HistoryGroup {
 }
 #[derive(serde::Serialize)]
 struct PreviewImage {
+    missing: bool,
     name: String,
     excluded: bool,
     left: f32,
@@ -643,6 +644,14 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
         0
     });
     ui.set_startup_enabled(platform::startup_enabled());
+    ui.put(
+        "compress_copy",
+        json!(controller.settings.borrow().compress_copy),
+    );
+    ui.put(
+        "copy_limit_mb",
+        json!(controller.settings.borrow().copy_limit_mb),
+    );
 
     ui.set_format_index(match controller.settings.borrow().format {
         Format::Png => 0,
@@ -664,6 +673,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
         controller.scan();
     }
 
+    let mut pending_delete = None;
     loop {
         let app = &controller;
         let timers = [
@@ -691,6 +701,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                                 | "library_exclusion_filter"
                                 | "schedule_minutes"
                                 | "schedule_enabled"
+                                | "compress_copy"
                                 | "schedule_apply"
                                 | "include_source_output"
                                 | "current_output_mode_index"
@@ -756,14 +767,36 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                         }
                     }
                     "quit" => app.request_quit(),
-                    "copy_library_photo" | "copy_history_photo" | "copy_preview_photo" => {
+                    "cancel_delete" | "confirm_delete" => {
+                        ui.put("delete_path", Value::Null);
+                        if let Some(path) = pending_delete.take()
+                            && action == "confirm_delete"
+                        {
+                            app.dispatch(
+                                Task::Recycle(path),
+                                tr!(
+                                    "正在移入回收站…",
+                                    "Moving to Recycle Bin…",
+                                    "ごみ箱に移動中…"
+                                ),
+                            );
+                        }
+                    }
+                    "copy_library_photo"
+                    | "copy_history_photo"
+                    | "copy_preview_photo"
+                    | "delete_library_photo"
+                    | "delete_history_photo"
+                    | "delete_preview_photo" => {
                         let path = match action.as_str() {
-                            "copy_library_photo" => app
+                            "copy_library_photo" | "delete_library_photo" => app
                                 .photos
                                 .borrow()
                                 .get(n as usize)
                                 .map(|photo| photo.path.clone()),
-                            "copy_history_photo" => app.history_photo_path(n as usize),
+                            "copy_history_photo" | "delete_history_photo" => {
+                                app.history_photo_path(n as usize)
+                            }
                             _ => app
                                 .preview_tiles
                                 .borrow()
@@ -771,21 +804,34 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                                 .map(|photo| photo.path.clone()),
                         };
                         if let Some(path) = path {
-                            let handle = ui.app.clone();
-                            tauri::async_runtime::spawn_blocking(move || {
-                                let status = match platform::copy_image(&path) {
-                                    Ok(()) => {
-                                        tr!("已复制图片", "Image copied", "画像をコピーしました")
-                                            .to_string()
-                                    }
-                                    Err(error) => tr_format!(
-                                        "复制图片失败：{error}",
-                                        "Copy failed: {error}",
-                                        "コピーに失敗しました：{error}"
-                                    ),
+                            if action.starts_with("delete_") {
+                                if !ui.get_busy() && pending_delete.is_none() {
+                                    ui.put("delete_path", json!(platform::display_path(&path)));
+                                    pending_delete = Some(path);
+                                }
+                            } else {
+                                let handle = ui.app.clone();
+                                let limit = {
+                                    let settings = app.settings.borrow();
+                                    settings.compress_copy.then_some(settings.copy_limit_mb)
                                 };
-                                let _ = handle.emit("state", json!({"status":status}));
-                            });
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    let status = match platform::copy_image(&path, limit) {
+                                        Ok(()) => tr!(
+                                            "已复制图片",
+                                            "Image copied",
+                                            "画像をコピーしました"
+                                        )
+                                        .to_string(),
+                                        Err(error) => tr_format!(
+                                            "复制图片失败：{error}",
+                                            "Copy failed: {error}",
+                                            "コピーに失敗しました：{error}"
+                                        ),
+                                    };
+                                    let _ = handle.emit("state", json!({"status":status}));
+                                });
+                            }
                         }
                     }
                     "add_folder" => app.choose_sources(true),
@@ -933,6 +979,16 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                         i18n::apply(language);
                         ui.localize(language);
                         ui.set_update_status(String::new());
+                        app.save_preferences();
+                    }
+                    "compress_copy_changed" => {
+                        app.settings.borrow_mut().compress_copy =
+                            ui.values.borrow()["compress_copy"] == true;
+                        app.save_preferences();
+                    }
+                    "copy_limit_changed" if (1..=1024).contains(&n) => {
+                        app.settings.borrow_mut().copy_limit_mb = n as u32;
+                        ui.put("copy_limit_mb", json!(n));
                         app.save_preferences();
                     }
                     "close_behavior_changed" => {
@@ -1307,6 +1363,40 @@ impl Controller {
                         Ok(()) => {}
                     }
                 }
+                Ok(Event::Recycled(path)) => {
+                    for tile in self.preview_tiles.borrow_mut().iter_mut() {
+                        if tile.path == path {
+                            tile.missing = true;
+                        }
+                    }
+                    self.show_preview_menu();
+                    for batch in self.history_batch_paths.borrow_mut().iter_mut() {
+                        batch.retain(|p| p != &path);
+                    }
+                    let mut state = ui.values.borrow_mut();
+                    if let Some(photos) = state["photos"].as_array_mut() {
+                        for (photo, entry) in photos.iter_mut().zip(self.photos.borrow().iter()) {
+                            if entry.path == path {
+                                photo["missing"] = json!(true);
+                                ui.dirty.borrow_mut().insert("photos".into());
+                            }
+                        }
+                    }
+                    if let Some(groups) = state["history_groups"].as_array_mut() {
+                        let paths = self.history_photo_paths.borrow();
+                        let mut paths = paths.iter();
+                        for group in groups {
+                            if let Some(photos) = group["photos"].as_array_mut() {
+                                for photo in photos {
+                                    if paths.next() == Some(&path) {
+                                        photo["missing"] = json!(true);
+                                        ui.dirty.borrow_mut().insert("history_groups".into());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 Ok(Event::Finished(status)) => {
                     ui.set_status(status.into());
                     ui.set_busy(false);
@@ -1483,6 +1573,7 @@ impl Controller {
             .borrow()
             .iter()
             .map(|tile| PreviewImage {
+                missing: tile.missing,
                 name: tile
                     .path
                     .file_name()

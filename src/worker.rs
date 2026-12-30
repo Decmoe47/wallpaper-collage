@@ -34,6 +34,8 @@ pub struct Settings {
     #[serde(alias = "current_links")]
     pub current_output: CurrentOutput,
     pub close_to_tray: bool,
+    pub compress_copy: bool,
+    pub copy_limit_mb: u32,
     pub hotkey: String,
     pub last_update_check: Option<u64>,
 }
@@ -87,6 +89,8 @@ impl Default for Settings {
             current_output: CurrentOutput::default(),
             language: Default::default(),
             close_to_tray: false,
+            compress_copy: false,
+            copy_limit_mb: 10,
             hotkey: "Ctrl+Shift+W".into(),
             last_update_check: None,
         }
@@ -94,6 +98,7 @@ impl Default for Settings {
 }
 
 pub enum Task {
+    Recycle(PathBuf),
     Scan {
         settings: Settings,
         seed: u64,
@@ -165,6 +170,7 @@ impl ExclusionFilter {
 }
 
 pub enum Event {
+    Recycled(PathBuf),
     Progress(String),
     ScanCancelled {
         sources: Vec<PathBuf>,
@@ -408,9 +414,49 @@ impl Worker {
         }
     }
 
+    fn forget_image(&mut self, path: &Path) -> io::Result<()> {
+        if let Some(composition) = &mut self.composition {
+            Arc::make_mut(composition).mark_missing(path);
+        }
+        self.catalog.assets.retain(|asset| asset.path != path);
+        self.cache.clear();
+        for batch in &mut self.history.batches {
+            batch.paths.retain(|p| p != path);
+        }
+        self.history.batches.retain(|batch| !batch.paths.is_empty());
+        self.history.save(&self.data)
+    }
+
     fn run(&mut self, task: Task, events: &Sender<Event>) -> bool {
         let preferences_only = matches!(task, Task::SavePreferences(_));
         match task {
+            Task::Recycle(path) => {
+                let status = match platform::recycle_image(&path) {
+                    Ok(()) => {
+                        let mut status = tr!(
+                            "图片已移入回收站",
+                            "Image moved to Recycle Bin",
+                            "画像をごみ箱に移動しました"
+                        )
+                        .to_string();
+                        append_write_error(
+                            &mut status,
+                            tr!("历史记录", "History", "履歴"),
+                            self.forget_image(&path),
+                        );
+                        if events.send(Event::Recycled(path)).is_err() {
+                            return false;
+                        }
+                        status
+                    }
+                    Err(error) => tr_format!(
+                        "移入回收站失败：{error}",
+                        "Could not recycle image: {error}",
+                        "ごみ箱に移動できません：{error}"
+                    ),
+                };
+                events.send(Event::Finished(status)).is_ok()
+            }
             Task::Scan {
                 settings,
                 seed,
@@ -577,6 +623,8 @@ impl Worker {
                         && settings.format != self.settings.format);
                 if preferences_only {
                     self.settings.close_to_tray = settings.close_to_tray;
+                    self.settings.compress_copy = settings.compress_copy;
+                    self.settings.copy_limit_mb = settings.copy_limit_mb;
                     self.settings.schedule = settings.schedule;
                     self.settings.current_output = settings.current_output;
                     self.settings.hotkey = settings.hotkey;
@@ -1274,6 +1322,7 @@ fn append_write_error(status: &mut String, label: &str, result: io::Result<()>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::catalog::History;
     use image::{ImageEncoder, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1301,6 +1350,8 @@ mod tests {
             let mut settings = Settings::default();
             settings.schedule.minutes = minutes;
             settings.close_to_tray = true;
+            settings.compress_copy = true;
+            settings.copy_limit_mb = 12;
             settings.hotkey = "Ctrl+Alt+W".into();
             tasks.send(Task::SavePreferences(settings)).unwrap();
         }
@@ -1314,6 +1365,8 @@ mod tests {
         let saved: Settings = catalog::read_json(&file).unwrap();
         assert_eq!(saved.schedule.minutes, 45);
         assert!(saved.close_to_tray);
+        assert!(saved.compress_copy);
+        assert_eq!(saved.copy_limit_mb, 12);
         assert_eq!(saved.hotkey, "Ctrl+Alt+W");
 
         // A regular file cannot serve as the settings directory.
@@ -2021,6 +2074,48 @@ mod tests {
         );
         assert_eq!(fs::read_dir(output).unwrap().count(), 1);
         drop(worker);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recycling_preserves_layout_and_removes_all_history_references_on_reload() {
+        let directory = test_directory("recycled");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("test.bmp");
+        RgbImage::new(160, 120).save(&path).unwrap();
+        let (events, _) = channel();
+        let mut worker = Worker::new(
+            directory.clone(),
+            Settings::default(),
+            Arc::new(AtomicBool::new(false)),
+            events,
+        );
+        worker
+            .catalog
+            .assets
+            .push(Asset::from_path(path.clone()).unwrap());
+        let layout =
+            Composition::replay(&[&worker.catalog.assets[0]], Options::default(), 1).unwrap();
+        let bounds = layout.preview_tiles()[0].bounds;
+        worker.composition = Some(Arc::new(layout));
+        let keep = directory.join("keep.bmp");
+        worker.history.record(
+            1,
+            GenerationSource::Manual,
+            vec![path.clone(), keep.clone()],
+        );
+        worker
+            .history
+            .record(2, GenerationSource::Manual, vec![path.clone()]);
+        fs::remove_file(&path).unwrap();
+        worker.forget_image(&path).unwrap();
+        assert!(worker.catalog.assets.is_empty());
+        let tiles = worker.composition.as_ref().unwrap().preview_tiles();
+        assert!(tiles[0].missing);
+        assert_eq!(tiles[0].bounds, bounds);
+        let history = History::open(&directory);
+        assert_eq!(history.batches.len(), 1);
+        assert_eq!(history.batches[0].paths, vec![keep]);
         fs::remove_dir_all(directory).unwrap();
     }
 

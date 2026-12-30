@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { useState, useEffect, useLayoutEffect, useRef, ReactNode, KeyboardEvent } from "react";
 import {
   FluentProvider,
+  Dialog, DialogSurface, DialogBody, DialogTitle, DialogContent, DialogActions,
   Button,
   Input,
   Dropdown,
@@ -64,6 +65,7 @@ import {
 import "./style.css";
 
 type Photo = {
+  missing?: boolean;
   name: string;
   thumbnail: string;
   excluded: boolean;
@@ -521,6 +523,20 @@ function App() {
   const photo = (p: Photo, j: number, view: PhotoView = "preview") => {
     const inGrid = view !== "preview";
     const history = view === "history";
+    const style = inGrid ? undefined : {
+      left: p.left * 100 + "%",
+      top: p.top * 100 + "%",
+      width: p.wide * 100 + "%",
+      height: p.tall * 100 + "%",
+    };
+    if (p.missing) {
+      return (
+        <div key={j} className={inGrid ? "photo missing" : "tile missing"} style={style} title={p.name}>
+          <span>{t("图片不存在")}</span>
+          {inGrid && <span className="photoName">{p.name}</span>}
+        </div>
+      );
+    }
     return (
     <Menu key={j} openOnContext surfaceMotion={{
       children: (_, { children, ...motion }) => <MenuMotion {...motion}>{children}</MenuMotion>,
@@ -530,16 +546,7 @@ function App() {
           title={p.name}
           aria-label={p.name + (p.excluded_by_folder ? t("，来源已禁用") : p.excluded ? t("，已排除") : "")}
           className={inGrid ? "photo" : "tile"}
-          style={
-            inGrid
-              ? {}
-              : {
-                  left: p.left * 100 + "%",
-                  top: p.top * 100 + "%",
-                  width: p.wide * 100 + "%",
-                  height: p.tall * 100 + "%",
-                }
-          }
+          style={style}
           onClick={() =>
             view === "library" && !busy && !p.excluded_by_folder && send("toggle_photo", j)
           }
@@ -588,6 +595,11 @@ function App() {
               }
             >
               {p.excluded ? t("取消排除") : t("排除图片")}
+            </MenuItem>
+            <MenuDivider />
+            <MenuItem icon={<DeleteRegular />} disabled={busy}
+              onClick={() => send("delete_" + view + "_photo", j)}>
+              {t("删除图片")}
             </MenuItem>
           </MenuGroup>
         </MenuList>
@@ -715,6 +727,26 @@ function App() {
   let historyIndex = 0;
   return (
     <div className="shell">
+      <Dialog open={!!s.delete_path} onOpenChange={(_, data) => {
+        if (!data.open) send("cancel_delete");
+      }}>
+        <DialogSurface>
+          <DialogBody>
+            <DialogTitle>{t("删除图片")}</DialogTitle>
+            <DialogContent>
+              {t("确定将这张原图移入回收站吗？")}
+              <div style={{ marginTop: 8, overflowWrap: "anywhere" }}>
+                <Caption1>{s.delete_path}</Caption1>
+              </div>
+            </DialogContent>
+            <DialogActions>
+              <Button onClick={() => send("cancel_delete")}>{t("取消")}</Button>
+              <Button appearance="primary" disabled={busy} icon={<DeleteRegular />}
+                onClick={() => send("confirm_delete")}>{t("移入回收站")}</Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
       <header className="top">
         <TabList
           selectedValue={page}
@@ -982,6 +1014,29 @@ function App() {
                 <span className="grow">{t("语言")}</span>
                 {select("language", [t("跟随系统"), "简体中文", "English", "日本語"], "language_changed", false)}
               </div>
+            </section>
+            <h2>{t("复制图片")}</h2>
+            <section className="settingGroup">
+              <div className="settingLine">
+                <CopyRegular />
+                {toggle(t("限制复制图片大小"), "compress_copy")}
+              </div>
+              {s.compress_copy && (
+                <div className="settingChildren">
+                  <div className="row">
+                    <span className="grow">{t("复制上限")}</span>
+                    <SpinButton aria-label={t("复制上限")} min={1} max={1024}
+                      value={s.copy_limit_mb} disabled={busy}
+                      onChange={(_, d) => {
+                        const n = d.value ?? Number(d.displayValue);
+                        if (Number.isInteger(n) && n >= 1 && n <= 1024)
+                          send("copy_limit_changed", n);
+                      }} />
+                    MB
+                  </div>
+                  <div><Caption1>{t("复制的图片若在剪贴板里大小超过上限时，会等比缩小并尽量接近上限。对原图不会有任何影响。")}</Caption1></div>
+                </div>
+              )}
             </section>
             <h2>{t("启动与关闭")}</h2>
             <section className="settingGroup">

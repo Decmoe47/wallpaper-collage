@@ -5,6 +5,78 @@ use std::{
 };
 
 #[cfg(windows)]
+fn shell_name(path: &Path) -> Vec<u16> {
+    let name = wide(path);
+    // Canonical filesystem paths carry the extended path prefix. The shell parser
+    // uses the equivalent Win32 spelling, including UNC paths.
+    let unc = wide(r"\\?\UNC\");
+    let local = wide(r"\\?\");
+    if name.starts_with(&unc[..unc.len() - 1]) {
+        [
+            vec![b'\\' as u16, b'\\' as u16],
+            name[unc.len() - 1..].to_vec(),
+        ]
+        .concat()
+    } else if name.starts_with(&local[..local.len() - 1]) {
+        name[local.len() - 1..].to_vec()
+    } else {
+        name
+    }
+}
+
+#[cfg(windows)]
+pub fn display_path(path: &Path) -> String {
+    let name = shell_name(path);
+    String::from_utf16_lossy(&name[..name.len() - 1])
+}
+
+#[cfg(not(windows))]
+pub fn display_path(path: &Path) -> String {
+    path.display().to_string()
+}
+
+#[cfg(windows)]
+pub fn recycle_image(path: &Path) -> io::Result<()> {
+    use windows::{
+        Win32::{System::Com::*, UI::Shell::*},
+        core::PCWSTR,
+    };
+    if !path.is_absolute() || !path.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let name = shell_name(path);
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(io::Error::other)?;
+        let result = (|| -> windows::core::Result<bool> {
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None)?;
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            op.SetOperationFlags(
+                FOFX_RECYCLEONDELETE
+                    | FOF_WANTNUKEWARNING
+                    | FOF_SILENT
+                    | FOF_NOERRORUI
+                    | FOF_NOCONFIRMATION,
+            )?;
+            op.DeleteItem(&item, None)?;
+            op.PerformOperations()?;
+            Ok(!op.GetAnyOperationsAborted()?.as_bool())
+        })();
+        CoUninitialize();
+        if !result.map_err(io::Error::other)? || path.try_exists()? {
+            return Err(io::ErrorKind::Other.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn recycle_image(_: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(windows)]
 pub fn release_heap_cache() {
     use windows_sys::Win32::System::{
         Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation},
@@ -170,22 +242,7 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
 
-    let name = wide(path);
-    // Canonical filesystem paths carry the extended path prefix. The shell parser
-    // uses the equivalent Win32 spelling, including UNC paths.
-    let unc = wide(r"\\?\UNC\");
-    let local = wide(r"\\?\");
-    let name = if name.starts_with(&unc[..unc.len() - 1]) {
-        [
-            vec![b'\\' as u16, b'\\' as u16],
-            name[unc.len() - 1..].to_vec(),
-        ]
-        .concat()
-    } else if name.starts_with(&local[..local.len() - 1]) {
-        name[local.len() - 1..].to_vec()
-    } else {
-        name
-    };
+    let name = shell_name(path);
     let directory = path.is_dir();
     let result = reveal_with_shell(&name, directory);
     if directory || result.is_ok() {
@@ -343,10 +400,107 @@ pub fn open_url(url: &str) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn copy_image(path: &Path) -> io::Result<()> {
-    let pixels = crate::catalog::decode_path(path)
+fn clipboard_png_size(pixels: &image::RgbaImage) -> io::Result<usize> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    // Mirror arboard's Windows PNG encoder without retaining the encoded image.
+    let mut size = 0usize;
+    struct Counter<'a>(&'a mut usize);
+    impl io::Write for Counter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            *self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    PngEncoder::new(Counter(&mut size))
+        .write_image(
+            pixels,
+            pixels.width(),
+            pixels.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(io::Error::other)?;
+    Ok(size)
+}
+
+#[cfg(windows)]
+fn fit_clipboard_image(source: image::RgbaImage, limit: usize) -> io::Result<image::RgbaImage> {
+    use image::imageops::{FilterType, resize};
+    let original = clipboard_png_size(&source)?;
+    if original <= limit {
+        return Ok(source);
+    }
+    // Leave 0.5–1 MB of headroom. At the 1 MB setting aim for 0.5 MB.
+    let upper = limit - 500_000;
+    let lower = limit.saturating_sub(1_000_000).max(450_000);
+    let target = (lower + upper) / 2;
+    let (w, h) = source.dimensions();
+    let edge = w.max(h);
+    let (mut low, mut high) = (0, edge);
+    let mut best = None;
+    let mut best_size = 0;
+    // Estimate by area, then search whole-pixel dimensions using measured PNG sizes.
+    let mut next = (edge as f64 * (target as f64 / original as f64).sqrt()) as u32;
+    while high - low > 1 {
+        let n = next.clamp(low + 1, high - 1);
+        let scale = |v| ((v as f64 * n as f64 / edge as f64).round() as u32).max(1);
+        let candidate = resize(&source, scale(w), scale(h), FilterType::Triangle);
+        let size = clipboard_png_size(&candidate)?;
+        if size <= upper {
+            low = n;
+            if size > best_size {
+                best_size = size;
+                best = Some(candidate);
+            }
+            if size >= lower {
+                break;
+            }
+        } else {
+            high = n;
+        }
+        next = low + (high - low) / 2;
+    }
+    best.ok_or_else(|| io::Error::other("PNG exceeds size limit"))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn copy_limit_preserves_small_images_and_fits_large_ones() {
+    let small = image::RgbaImage::from_pixel(120, 80, image::Rgba([20, 40, 60, 80]));
+    let exact = clipboard_png_size(&small).unwrap();
+    assert_eq!(fit_clipboard_image(small.clone(), exact).unwrap(), small);
+
+    let mut seed = 12345u32;
+    let large = image::RgbaImage::from_fn(800, 1200, |_, _| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        image::Rgba([seed as u8, (seed >> 8) as u8, (seed >> 16) as u8, 255])
+    });
+    for (limit, range) in [
+        (1_000_000, 450_000..=500_000),
+        (2_000_000, 1_000_000..=1_500_000),
+        (3_000_000, 2_000_000..=2_500_000),
+    ] {
+        let fitted = fit_clipboard_image(large.clone(), limit).unwrap();
+        let size = clipboard_png_size(&fitted).unwrap();
+        println!("limit={limit}, png={size}");
+        assert!(range.contains(&size));
+        assert!((fitted.width() * 3).abs_diff(fitted.height() * 2) <= 2);
+    }
+}
+
+#[cfg(windows)]
+pub fn copy_image(path: &Path, limit_mb: Option<u32>) -> io::Result<()> {
+    let mut pixels = crate::catalog::decode_path(path)
         .map_err(io::Error::other)?
         .into_rgba8();
+    if let Some(mb) = limit_mb {
+        pixels = fit_clipboard_image(pixels, mb.clamp(1, 1024) as usize * 1_000_000)?;
+    }
     let image = arboard::ImageData {
         width: pixels.width() as usize,
         height: pixels.height() as usize,
@@ -799,7 +953,7 @@ pub fn reveal(_path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn copy_image(_path: &Path) -> io::Result<()> {
+pub fn copy_image(_path: &Path, _limit_mb: Option<u32>) -> io::Result<()> {
     Err(io::Error::other(tr!(
         "仅 Windows 支持复制图片",
         "Copying images requires Windows",

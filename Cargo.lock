@@ -3535,7 +3535,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaper-collage"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3545,6 +3545,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows",
  "windows-sys 0.61.2",
  "zune-jpeg",
 ]

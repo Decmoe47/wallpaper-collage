@@ -111,18 +111,22 @@ pub fn valid_size(width: u32, height: u32) -> bool {
         && u64::from(width) * u64::from(height) <= 40_000_000
 }
 
+#[derive(Clone)]
 pub struct Composition {
     options: Options,
     tiles: Vec<Placement>,
 }
 
+#[derive(Clone)]
 struct Placement {
+    missing: bool,
     asset: Asset,
     destination: Rect,
     source: SourceRegion,
 }
 
 pub struct PreviewTile {
+    pub missing: bool,
     pub path: PathBuf,
     pub bounds: [f32; 4],
 }
@@ -228,6 +232,7 @@ impl Composition {
                     let asset = assets[image].clone();
                     let (destination, source) = framing(rect, asset.aspect(), fill);
                     Placement {
+                        missing: false,
                         asset,
                         destination,
                         source,
@@ -237,12 +242,21 @@ impl Composition {
         })
     }
 
+    pub fn mark_missing(&mut self, path: &Path) {
+        for tile in &mut self.tiles {
+            if tile.asset.path == path {
+                tile.missing = true;
+            }
+        }
+    }
+
     pub fn preview_tiles(&self) -> Vec<PreviewTile> {
         let w = self.options.width as f32;
         let h = self.options.height as f32;
         self.tiles
             .iter()
             .map(|tile| PreviewTile {
+                missing: tile.missing,
                 path: tile.asset.path.clone(),
                 bounds: [
                     tile.destination.x as f32 / w,
@@ -255,7 +269,10 @@ impl Composition {
     }
 
     pub fn source_paths(&self) -> impl Iterator<Item = &Path> {
-        self.tiles.iter().map(|tile| tile.asset.path.as_path())
+        self.tiles
+            .iter()
+            .filter(|tile| !tile.missing)
+            .map(|tile| tile.asset.path.as_path())
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -288,11 +305,15 @@ impl Composition {
             RgbImage::from_pixel(scale(options.width), scale(options.height), background);
 
         for Placement {
+            missing,
             asset,
             destination: rect,
             source: crop,
         } in &self.tiles
         {
+            if *missing {
+                continue;
+            }
             if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                 return Err(RenderError {
                     path: asset.path.clone(),
