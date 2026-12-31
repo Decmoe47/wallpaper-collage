@@ -102,6 +102,7 @@ const specialHotkeys = new Map<string, string>([
 const historySourceLabels = {
   manual: "手动重新拼贴",
   scheduled: "定时自动生成",
+  random_schedule: "额外定时随机",
   preview_update: "调整后生成",
   unknown: "来源未知",
 } as const;
@@ -727,6 +728,42 @@ function App() {
   let historyIndex = 0;
   return (
     <div className="shell">
+      <Dialog modalType="alert" open={!!s.lock_conflict} onOpenChange={(_, data) => {
+        if (!data.open) send("dismiss_lock_conflict");
+      }}>
+        <DialogSurface>
+          <DialogBody>
+            <DialogTitle>{t("锁屏壁纸设置冲突")}</DialogTitle>
+            <DialogContent>
+              {s.lock_conflict === "current"
+                ? t("锁屏壁纸只能使用一个来源。已自动关闭「将当前拼贴同步到锁屏」。")
+                : t("锁屏壁纸只能使用一个来源。已自动关闭「额外定时随机」中的「设为锁屏壁纸」。")}
+            </DialogContent>
+            <DialogActions>
+              <Button appearance="primary" onClick={() => send("dismiss_lock_conflict")}>
+                {t("确定")}
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
+      <Dialog modalType="alert" open={!!s.output_conflict} onOpenChange={(_, data) => {
+        if (!data.open) send("dismiss_output_conflict");
+      }}>
+        <DialogSurface>
+          <DialogBody>
+            <DialogTitle>{t("输出目录冲突")}</DialogTitle>
+            <DialogContent>
+              {t("额外定时随机不能与当前拼贴输出或定时保存共用目录。请选择其他目录。")}
+            </DialogContent>
+            <DialogActions>
+              <Button appearance="primary" onClick={() => send("dismiss_output_conflict")}>
+                {t("确定")}
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
       <Dialog open={!!s.delete_path} onOpenChange={(_, data) => {
         if (!data.open) send("cancel_delete");
       }}>
@@ -1122,6 +1159,52 @@ function App() {
                   [t("复制"), t("硬链接")], "current_output_mode_changed"))}
               </div>
             </details>
+            <section className="settingGroup">
+              <div className="settingLine">
+                {toggle(t("将当前拼贴同步到锁屏"), "sync_lock_screen")}
+              </div>
+            </section>
+            <h2>{t("额外定时随机")}</h2>
+            <section className="settingGroup">
+              <div className="settingLine">
+                <TimerRegular />
+                {toggle(t("启用额外定时随机"), "random_enabled", "random_changed")}
+              </div>
+              <div className="settingChildren">
+                <div><Caption1>{t("仅更新指定目录的拼贴，不更换桌面壁纸。与其他生成共享单图冷却。")}</Caption1></div>
+                {s.random_conflict && (
+                  <div role="alert" style={{color: "var(--colorPaletteRedForeground1)"}}>
+                    {t("输出目录冲突，额外定时随机已暂停。请重新选择目录。")}
+                  </div>
+                )}
+              </div>
+              {(s.random_enabled || s.random_conflict) && (
+                <div className="settingChildren scheduleChildren">
+                  <div className="row">
+                    <span className="grow">{t("生成间隔")}</span>
+                    <SpinButton aria-label={t("生成间隔（分钟）")} min={1} max={1440}
+                      disabled={busy} value={Number(s.random_minutes)}
+                      onChange={(_, d) => {
+                        const n = d.value ?? Number(d.displayValue);
+                        if (Number.isInteger(n) && n >= 1 && n <= 1440)
+                          send("random_changed", null, { random_minutes: n });
+                      }} />
+                    {t("分钟")}
+                  </div>
+                  {toggle(t("设为锁屏壁纸"), "random_lock_screen")}
+                  {dir("random", t("输出目录"))}
+                  {toggle(t("包含原图"), "random_sources", "random_changed")}
+                  {row(t("输出方式"), select("random_mode",
+                    [t("复制"), t("硬链接")], "random_changed"))}
+                  <div className="row">
+                    <span className="grow" role="status">
+                      {!s.random_directory && !s.random_lock_screen ? t("请选择输出目录或启用锁屏壁纸。") : !s.source_details?.length && t("请先添加图片来源。")}
+                    </span>
+                    {button(t("立即执行"), "run_random_now", !s.random_enabled || s.random_conflict || !s.source_details?.length || (!s.random_directory && !s.random_lock_screen))}
+                  </div>
+                </div>
+              )}
+            </section>
           </article>
         )}
         {page === 3 && (

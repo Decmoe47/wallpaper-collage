@@ -25,6 +25,35 @@ fn shell_name(path: &Path) -> Vec<u16> {
 }
 
 #[cfg(windows)]
+pub fn apply_lock_screen(image: &image::RgbImage) -> Result<(), Box<dyn std::error::Error>> {
+    use windows::{
+        Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
+        System::UserProfile::LockScreen,
+        Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+    };
+    static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = UPDATE.lock().unwrap();
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95).encode_image(image)?;
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    let result = (|| -> windows::core::Result<()> {
+        let stream = InMemoryRandomAccessStream::new()?;
+        let writer = DataWriter::new()?;
+        writer.WriteBytes(&bytes)?;
+        stream.WriteAsync(&writer.DetachBuffer()?)?.join()?;
+        stream.Seek(0)?;
+        LockScreen::SetImageStreamAsync(&stream)?.join()
+    })();
+    unsafe { CoUninitialize() };
+    Ok(result?)
+}
+
+#[cfg(not(windows))]
+pub fn apply_lock_screen(_: &image::RgbImage) -> Result<(), Box<dyn std::error::Error>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(windows)]
 pub fn display_path(path: &Path) -> String {
     let name = shell_name(path);
     String::from_utf16_lossy(&name[..name.len() - 1])

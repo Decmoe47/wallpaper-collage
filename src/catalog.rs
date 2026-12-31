@@ -23,6 +23,7 @@ pub enum GenerationSource {
     Unknown,
     Manual,
     Scheduled,
+    RandomSchedule,
     PreviewUpdate,
 }
 

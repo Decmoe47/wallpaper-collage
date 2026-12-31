@@ -567,6 +567,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
         catalog::read_json(&data.join("settings.json")).unwrap_or_default();
     i18n::apply(settings.language);
     settings.options = settings.options.sanitize();
+    settings.random_schedule.minutes = settings.random_schedule.minutes.clamp(1, 1440);
     settings.schedule.minutes = settings.schedule.minutes.clamp(1, 1440);
     let (hotkey, hotkey_events) = platform::Hotkey::start(settings.hotkey.clone());
 
@@ -596,6 +597,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
             )
         });
     }
+    let lock_conflict = settings.sync_lock_screen && settings.set_lock_screen(false, true);
     let starting_hidden = std::env::args_os().any(|arg| arg == "--tray");
     let (tasks, events, stop_reading) = worker::start(data, settings.clone());
     let (update_tasks, update_results) = channel();
@@ -630,6 +632,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
         ),
         timer: Timer::default(),
         schedule_timer: Timer::default(),
+        random_timer: Timer::default(),
         release_timer: Timer::default(),
         update_timer: Timer::default(),
         update_poll: Timer::default(),
@@ -638,6 +641,10 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
     controller.show_options();
     controller.show_schedule();
     controller.show_current_output();
+    if lock_conflict {
+        ui.put("lock_conflict", json!("random"));
+        controller.save_preferences();
+    }
     ui.set_close_behavior(if controller.settings.borrow().close_to_tray {
         1
     } else {
@@ -659,14 +666,16 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
         Format::WebP => 2,
     });
 
-    controller.arm_schedule();
+    controller.arm_schedule(false);
+    controller.arm_schedule(true);
     controller.arm_updates();
     if !starting_hidden {
         ui.show()?;
     }
     let scan_on_startup = {
         let settings = controller.settings.borrow();
-        settings.current_output.directory.is_some()
+        settings.sync_lock_screen
+            || settings.current_output.directory.is_some()
             || (!starting_hidden && !settings.sources.is_empty())
     };
     if scan_on_startup {
@@ -679,6 +688,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
         let timers = [
             &app.timer,
             &app.schedule_timer,
+            &app.random_timer,
             &app.release_timer,
             &app.update_timer,
             &app.update_poll,
@@ -767,6 +777,7 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                         }
                     }
                     "quit" => app.request_quit(),
+                    "dismiss_output_conflict" => ui.put("output_conflict", json!(false)),
                     "cancel_delete" | "confirm_delete" => {
                         ui.put("delete_path", Value::Null);
                         if let Some(path) = pending_delete.take()
@@ -996,23 +1007,77 @@ fn run(app_handle: tauri::AppHandle, rx: Receiver<Message>) -> Result<(), tauri:
                             app.ui().get_close_behavior() == 1;
                         app.save_preferences();
                     }
+                    "random_changed" => {
+                        {
+                            let mut settings = app.settings.borrow_mut();
+                            let random = &mut settings.random_schedule;
+                            if let Some(enabled) = patch["random_enabled"].as_bool() {
+                                random.enabled = enabled;
+                            }
+                            if let Some(minutes @ 1..=1440) = patch["random_minutes"].as_u64() {
+                                random.minutes = minutes as u32;
+                            }
+                            if let Some(include) = patch["random_sources"].as_bool() {
+                                random.output.include_sources = include;
+                            }
+                            if let Some(index) = patch["random_mode"].as_i64() {
+                                random.output.mode = if index == 0 {
+                                    OutputMode::Copy
+                                } else {
+                                    OutputMode::HardLink
+                                };
+                            }
+                        }
+                        app.commit_schedule(true);
+                    }
+                    "pick_random_directory" => app.pick_current_output_directory(true),
+                    "clear_random_directory" => {
+                        app.settings.borrow_mut().random_schedule.output.directory = None;
+                        app.commit_schedule(true);
+                    }
+                    "run_random_now" => app.run_scheduled(true),
                     "schedule_enabled_changed" => {
                         app.settings.borrow_mut().schedule.enabled =
                             app.ui().get_schedule_enabled();
-                        app.commit_schedule();
+                        app.commit_schedule(false);
                     }
                     "schedule_apply_changed" => {
                         app.settings.borrow_mut().schedule.apply = app.ui().get_schedule_apply();
-                        app.commit_schedule();
+                        app.commit_schedule(false);
                     }
                     "schedule_interval_changed" => app.update_schedule_interval(),
                     "pick_schedule_directory" => app.pick_schedule_directory(),
                     "clear_schedule_directory" => {
                         app.settings.borrow_mut().schedule.directory = None;
-                        app.commit_schedule();
+                        app.commit_schedule(false);
                     }
-                    "run_schedule_now" => app.run_scheduled(),
-                    "pick_current_output_directory" => app.pick_current_output_directory(),
+                    "run_schedule_now" => app.run_scheduled(false),
+                    "dismiss_lock_conflict" => ui.put("lock_conflict", json!(null)),
+                    "sync_lock_screen_changed" | "random_lock_screen_changed" => {
+                        let random = action == "random_lock_screen_changed";
+                        let key = if random {
+                            "random_lock_screen"
+                        } else {
+                            "sync_lock_screen"
+                        };
+                        if let Some(enabled) = patch[key].as_bool() {
+                            let conflict =
+                                app.settings.borrow_mut().set_lock_screen(random, enabled);
+                            if conflict {
+                                ui.put(
+                                    "lock_conflict",
+                                    json!(if random { "current" } else { "random" }),
+                                );
+                            }
+                            app.show_current_output();
+                            if random || conflict {
+                                app.commit_schedule(true);
+                            } else {
+                                app.save_preferences();
+                            }
+                        }
+                    }
+                    "pick_current_output_directory" => app.pick_current_output_directory(false),
                     "clear_current_output_directory" => {
                         app.settings.borrow_mut().current_output.directory = None;
                         app.commit_current_output();
@@ -1099,6 +1164,7 @@ struct Controller {
     seed: Cell<u64>,
     timer: Timer,
     schedule_timer: Timer,
+    random_timer: Timer,
     release_timer: Timer,
     update_timer: Timer,
     update_poll: Timer,
@@ -1686,6 +1752,17 @@ impl Controller {
         let ui = self.ui();
         let settings = self.settings.borrow();
         let schedule = &settings.schedule;
+        let random = &settings.random_schedule;
+        ui.put("random_conflict", json!(settings.random_conflict()));
+        ui.put("random_lock_screen", json!(random.lock_screen));
+        ui.put("random_enabled", json!(random.enabled));
+        ui.put("random_minutes", json!(random.minutes));
+        ui.put("random_sources", json!(random.output.include_sources));
+        ui.put(
+            "random_mode",
+            json!(i32::from(random.output.mode == OutputMode::HardLink)),
+        );
+        ui.put("random_directory", json!(random.output.directory));
         ui.set_schedule_enabled(schedule.enabled);
         ui.set_schedule_apply(schedule.apply);
         ui.set_schedule_minutes(schedule.minutes.to_string().into());
@@ -1711,6 +1788,7 @@ impl Controller {
     fn show_current_output(&self) {
         let ui = self.ui();
         let settings = self.settings.borrow();
+        ui.put("sync_lock_screen", json!(settings.sync_lock_screen));
         let output = &settings.current_output;
         ui.set_include_source_output(output.include_sources);
         ui.set_current_output_mode_index(match output.mode {
@@ -1728,6 +1806,7 @@ impl Controller {
 
     fn commit_current_output(self: &Rc<Self>) {
         self.show_current_output();
+        self.resume_random_if_resolved();
         self.save_preferences();
     }
 
@@ -1737,46 +1816,69 @@ impl Controller {
             return;
         };
         self.settings.borrow_mut().schedule.minutes = minutes;
-        self.commit_schedule();
+        self.commit_schedule(false);
     }
 
-    fn commit_schedule(self: &Rc<Self>) {
+    fn commit_schedule(self: &Rc<Self>, independent: bool) {
+        if !independent {
+            self.resume_random_if_resolved();
+        }
         self.show_schedule();
-        self.arm_schedule();
+        self.arm_schedule(independent);
         self.save_preferences();
     }
 
-    fn arm_schedule(self: &Rc<Self>) {
-        self.schedule_timer.stop();
-        let schedule = &self.settings.borrow().schedule;
-        if schedule.runnable() && !self.quit_pending.get() {
-            self.schedule_after(Duration::from_secs(u64::from(schedule.minutes) * 60));
+    fn resume_random_if_resolved(self: &Rc<Self>) {
+        let ui = self.ui();
+        if ui.values.borrow()["random_conflict"] == true
+            && !self.settings.borrow().random_conflict()
+        {
+            ui.put("random_conflict", json!(false));
+            self.arm_schedule(true);
         }
     }
 
-    fn schedule_after(self: &Rc<Self>, duration: Duration) {
+    fn schedule_timer_for(&self, independent: bool) -> &Timer {
+        if independent {
+            &self.random_timer
+        } else {
+            &self.schedule_timer
+        }
+    }
+
+    fn arm_schedule(self: &Rc<Self>, independent: bool) {
+        self.schedule_timer_for(independent).stop();
+        let settings = self.settings.borrow();
+        let (enabled, ready, minutes) = settings.schedule_state(independent);
+        if enabled && ready && !self.quit_pending.get() {
+            self.schedule_after(independent, Duration::from_secs(u64::from(minutes) * 60));
+        }
+    }
+
+    fn schedule_after(self: &Rc<Self>, independent: bool, duration: Duration) {
         let weak = Rc::downgrade(self);
-        self.schedule_timer
+        self.schedule_timer_for(independent)
             .start(TimerMode::SingleShot, duration, move || {
                 if let Some(controller) = weak.upgrade() {
                     if controller.ui().get_busy() {
-                        controller.schedule_after(Duration::from_secs(2));
+                        controller.schedule_after(independent, Duration::from_secs(2));
                     } else {
-                        controller.run_scheduled();
+                        controller.run_scheduled(independent);
                     }
                 }
             });
     }
 
-    fn run_scheduled(self: &Rc<Self>) {
+    fn run_scheduled(self: &Rc<Self>, independent: bool) {
         if self.quit_pending.get() || self.ui().get_busy() {
             return;
         }
         let settings = self.settings.borrow().clone();
-        if !settings.schedule.enabled {
+        let (enabled, ready, _) = settings.schedule_state(independent);
+        if !enabled {
             return;
         }
-        if settings.sources.is_empty() || !settings.schedule.ready() {
+        if settings.sources.is_empty() || !ready {
             self.show_schedule_result(tr!(
                 "请选择图片来源及输出方式",
                 "Choose an image source and output method",
@@ -1795,9 +1897,10 @@ impl Controller {
             self.loaded.set(true);
             self.dispatch(
                 Task::Scheduled {
+                    independent,
                     settings,
                     seed: self.next_seed(),
-                    preview: !self.hidden.get(),
+                    preview: !independent && !self.hidden.get(),
                     browse: self.browse_request(self.ui().get_page()),
                 },
                 tr!(
@@ -1807,7 +1910,7 @@ impl Controller {
                 ),
             );
         }
-        self.arm_schedule();
+        self.arm_schedule(independent);
     }
 
     fn arm_updates(self: &Rc<Self>) {
@@ -2050,6 +2153,7 @@ impl Controller {
     fn request_quit(&self) {
         self.quit_pending.set(true);
         self.schedule_timer.stop();
+        self.random_timer.stop();
         let ui = self.ui();
         ui.save_window_placement();
         if ui.get_reading() {
@@ -2200,61 +2304,73 @@ impl Controller {
     }
 
     #[cfg(windows)]
-    fn pick_schedule_directory(self: &Rc<Self>) {
-        let ui = self.ui();
+    fn pick_output_directory(&self, independent: bool, title: &str) -> Option<PathBuf> {
+        let window = self.ui().window();
         let directory = rfd::FileDialog::new()
-            .set_parent(&ui.window())
-            .set_title(tr!(
+            .set_parent(&window)
+            .set_title(title)
+            .pick_folder()?;
+        if self
+            .settings
+            .borrow()
+            .conflicts_with(&directory, independent)
+        {
+            self.ui().put("output_conflict", json!(true));
+            return None;
+        }
+        Some(directory)
+    }
+
+    #[cfg(not(windows))]
+    fn pick_output_directory(&self, _: bool, _: &str) -> Option<PathBuf> {
+        self.ui().set_status(
+            tr!(
+                "文件夹选择器仅在 Windows 上可用",
+                "Folder selection requires Windows",
+                "フォルダー選択は Windows 専用です"
+            )
+            .into(),
+        );
+        None
+    }
+
+    fn pick_schedule_directory(self: &Rc<Self>) {
+        if let Some(directory) = self.pick_output_directory(
+            false,
+            tr!(
                 "选择壁纸自动保存文件夹",
                 "Choose wallpaper auto-save folder",
                 "壁紙の自動保存先を選択"
-            ))
-            .pick_folder();
-        if let Some(directory) = directory {
+            ),
+        ) {
             self.settings.borrow_mut().schedule.directory = Some(directory);
-            self.commit_schedule();
+            self.commit_schedule(false);
         }
     }
 
-    #[cfg(not(windows))]
-    fn pick_schedule_directory(self: &Rc<Self>) {
-        self.ui().set_status(
+    fn pick_current_output_directory(self: &Rc<Self>, independent: bool) {
+        let title = if independent {
             tr!(
-                "文件夹选择器仅在 Windows 上可用",
-                "Folder selection requires Windows",
-                "フォルダー選択は Windows 専用です"
+                "选择额外定时随机的输出目录",
+                "Choose random collage output folder",
+                "ランダムコラージュの出力先を選択"
             )
-            .into(),
-        );
-    }
-
-    #[cfg(windows)]
-    fn pick_current_output_directory(self: &Rc<Self>) {
-        let ui = self.ui();
-        let directory = rfd::FileDialog::new()
-            .set_parent(&ui.window())
-            .set_title(tr!(
-                "选择当前壁纸输出文件夹",
-                "Choose current wallpaper output folder",
-                "現在の壁紙の出力先を選択"
-            ))
-            .pick_folder();
-        if let Some(directory) = directory {
-            self.settings.borrow_mut().current_output.directory = Some(directory);
-            self.commit_current_output();
+        } else {
+            tr!(
+                "选择当前拼贴输出文件夹",
+                "Choose current collage output folder",
+                "現在のコラージュの出力先を選択"
+            )
+        };
+        if let Some(directory) = self.pick_output_directory(independent, title) {
+            if independent {
+                self.settings.borrow_mut().random_schedule.output.directory = Some(directory);
+                self.commit_schedule(true);
+            } else {
+                self.settings.borrow_mut().current_output.directory = Some(directory);
+                self.commit_current_output();
+            }
         }
-    }
-
-    #[cfg(not(windows))]
-    fn pick_current_output_directory(self: &Rc<Self>) {
-        self.ui().set_status(
-            tr!(
-                "文件夹选择器仅在 Windows 上可用",
-                "Folder selection requires Windows",
-                "フォルダー選択は Windows 専用です"
-            )
-            .into(),
-        );
     }
 
     #[cfg(windows)]

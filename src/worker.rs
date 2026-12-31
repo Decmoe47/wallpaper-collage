@@ -31,8 +31,10 @@ pub struct Settings {
     pub options: Options,
     pub format: Format,
     pub schedule: Schedule,
+    pub random_schedule: RandomSchedule,
     #[serde(alias = "current_links")]
     pub current_output: CurrentOutput,
+    pub sync_lock_screen: bool,
     pub close_to_tray: bool,
     pub compress_copy: bool,
     pub copy_limit_mb: u32,
@@ -49,6 +51,26 @@ pub struct Schedule {
     pub directory: Option<PathBuf>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RandomSchedule {
+    pub lock_screen: bool,
+    pub enabled: bool,
+    pub minutes: u32,
+    pub output: CurrentOutput,
+}
+
+impl Default for RandomSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            minutes: 30,
+            lock_screen: false,
+            output: CurrentOutput::default(),
+        }
+    }
+}
+
 impl Default for Schedule {
     fn default() -> Self {
         Self {
@@ -60,13 +82,62 @@ impl Default for Schedule {
     }
 }
 
-impl Schedule {
-    pub fn ready(&self) -> bool {
-        self.apply || self.directory.is_some()
+impl Settings {
+    // Return whether enabling this source displaced the other one.
+    pub fn set_lock_screen(&mut self, random: bool, enabled: bool) -> bool {
+        let (selected, other) = if random {
+            (
+                &mut self.random_schedule.lock_screen,
+                &mut self.sync_lock_screen,
+            )
+        } else {
+            (
+                &mut self.sync_lock_screen,
+                &mut self.random_schedule.lock_screen,
+            )
+        };
+        *selected = enabled;
+        enabled && std::mem::take(other)
     }
 
-    pub fn runnable(&self) -> bool {
-        self.enabled && self.ready()
+    pub fn random_conflict(&self) -> bool {
+        let Some(random) = &self.random_schedule.output.directory else {
+            return false;
+        };
+        self.conflicts_with(random, true)
+    }
+
+    pub fn conflicts_with(&self, random: &Path, independent: bool) -> bool {
+        let others = if independent {
+            [&self.current_output.directory, &self.schedule.directory]
+        } else {
+            [&self.random_schedule.output.directory, &None]
+        };
+        others.into_iter().flatten().any(|other| {
+            random == other
+                || match (random.canonicalize(), other.canonicalize()) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => random.as_os_str().eq_ignore_ascii_case(other.as_os_str()),
+                }
+        })
+    }
+
+    pub fn schedule_state(&self, independent: bool) -> (bool, bool, u32) {
+        if independent {
+            let task = &self.random_schedule;
+            (
+                task.enabled,
+                (task.lock_screen || task.output.directory.is_some()) && !self.random_conflict(),
+                task.minutes,
+            )
+        } else {
+            let task = &self.schedule;
+            (
+                task.enabled,
+                task.apply || task.directory.is_some(),
+                task.minutes,
+            )
+        }
     }
 }
 
@@ -86,7 +157,9 @@ impl Default for Settings {
             options: options.sanitize(),
             format: Format::Png,
             schedule: Schedule::default(),
+            random_schedule: RandomSchedule::default(),
             current_output: CurrentOutput::default(),
+            sync_lock_screen: false,
             language: Default::default(),
             close_to_tray: false,
             compress_copy: false,
@@ -124,6 +197,7 @@ pub enum Task {
     Redraw,
     Release,
     Scheduled {
+        independent: bool,
         settings: Settings,
         seed: u64,
         preview: bool,
@@ -254,6 +328,7 @@ pub fn read_cancelled() -> &'static str {
 }
 
 struct OutputJob {
+    lock_screen: bool,
     id: u64,
     options: CurrentOutput,
     format: Format,
@@ -326,19 +401,34 @@ impl OutputJob {
         if self.cancelled.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let (Some(directory), Some(composition)) = (&self.options.directory, &self.composition)
-        else {
+        if self.options.directory.is_none() || self.composition.is_none() {
             current_output::clear(data)?;
             *target.lock().unwrap() = None;
+            if !self.lock_screen {
+                return Ok(());
+            }
+        }
+        let Some(composition) = &self.composition else {
             return Ok(());
         };
-        let directory = directory.canonicalize()?;
         let rendered = match self.rendered.take() {
             Some(rendered) => rendered,
             None => composition
                 .render(None, Some(&self.cancelled))
                 .map_err(|error| io::Error::other(error.message))?,
         };
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let lock_result = if self.lock_screen {
+            sync_lock_screen(&rendered)
+        } else {
+            Ok(())
+        };
+        let Some(directory) = &self.options.directory else {
+            return lock_result;
+        };
+        let directory = directory.canonicalize()?;
         // Retain the previous files while the new full-size wallpaper is rendering.
         {
             let mut target = target.lock().unwrap();
@@ -360,9 +450,22 @@ impl OutputJob {
             &rendered,
             self.format,
             self.options.mode,
+            false,
             sources,
-        )
+        )?;
+        lock_result
     }
+}
+
+fn sync_lock_screen(image: &RgbImage) -> Result<(), Box<dyn std::error::Error>> {
+    platform::apply_lock_screen(image).map_err(|err| {
+        tr_format!(
+            "锁屏更新失败：{err}",
+            "Lock screen update failed: {err}",
+            "ロック画面の更新に失敗しました：{err}"
+        )
+        .into()
+    })
 }
 
 const SINGLE_COOLDOWN: usize = 10;
@@ -617,7 +720,8 @@ impl Worker {
                 sent
             }
             Task::Store(settings) | Task::SavePreferences(settings) => {
-                let output_changed = settings.current_output != self.settings.current_output
+                let output_changed = settings.sync_lock_screen != self.settings.sync_lock_screen
+                    || settings.current_output != self.settings.current_output
                     || (!preferences_only
                         && settings.current_output.directory.is_some()
                         && settings.format != self.settings.format);
@@ -626,13 +730,24 @@ impl Worker {
                     self.settings.compress_copy = settings.compress_copy;
                     self.settings.copy_limit_mb = settings.copy_limit_mb;
                     self.settings.schedule = settings.schedule;
+                    self.settings.random_schedule = settings.random_schedule;
                     self.settings.current_output = settings.current_output;
+                    self.settings.sync_lock_screen = settings.sync_lock_screen;
                     self.settings.hotkey = settings.hotkey;
                 } else {
                     self.update_settings(settings);
                 }
                 let result = self
                     .save_settings()
+                    .and_then(|_| {
+                        if self.settings.random_schedule.output.directory.is_none()
+                            && current_output::has_files(&self.data.join("random"))
+                        {
+                            current_output::clear(&self.data.join("random"))
+                        } else {
+                            Ok(())
+                        }
+                    })
                     .map_err(|error| write_error(tr!("设置", "Settings", "設定"), &error));
                 let output = if output_changed {
                     self.prepare_output(None, events)
@@ -664,6 +779,7 @@ impl Worker {
                 ))
                 .is_ok(),
             Task::Scheduled {
+                independent,
                 settings,
                 seed,
                 preview,
@@ -681,7 +797,7 @@ impl Worker {
                     )
                     .into(),
                 ));
-                let (mut status, rendered) = self.scheduled(seed);
+                let (mut status, rendered) = self.scheduled(seed, independent);
                 let history_write = if rendered.is_some() {
                     self.record_history(GenerationSource::Scheduled)
                 } else {
@@ -699,7 +815,7 @@ impl Worker {
                 );
                 let output =
                     rendered.and_then(|rendered| self.prepare_output(Some(rendered), events));
-                let sent = if preview {
+                let sent = if preview && !independent {
                     let library = self.library(browse.as_ref());
                     let library = if self.stopped() {
                         self.library(None)
@@ -783,7 +899,11 @@ impl Worker {
         let Some(composition) = &self.composition else {
             return Ok(());
         };
-        let paths: Vec<_> = composition.source_paths().map(Path::to_owned).collect();
+        let paths = composition.source_paths().map(Path::to_owned).collect();
+        self.record_paths(source, paths)
+    }
+
+    fn record_paths(&mut self, source: GenerationSource, paths: Vec<PathBuf>) -> io::Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -810,7 +930,10 @@ impl Worker {
 
     fn scan(&mut self, settings: &Settings, events: &Sender<Event>) -> Option<io::Result<()>> {
         let mut last_update = Instant::now();
-        let generated_files: HashSet<_> = current_output::paths(&self.data).into_iter().collect();
+        let generated_files: HashSet<_> = current_output::paths(&self.data)
+            .into_iter()
+            .chain(current_output::paths(&self.data.join("random")))
+            .collect();
         let destination = &self.output.destination;
         let result = self.catalog.scan(
             &settings.sources,
@@ -865,7 +988,7 @@ impl Worker {
         events: &Sender<Event>,
     ) -> Option<OutputJob> {
         let options = &self.settings.current_output;
-        let enabled = options.directory.is_some();
+        let enabled = options.directory.is_some() || self.settings.sync_lock_screen;
         let was_enabled = std::mem::replace(&mut self.output.enabled, enabled);
         if !enabled && !was_enabled && !current_output::has_files(&self.data) {
             return None;
@@ -878,6 +1001,7 @@ impl Worker {
         let id = self.output.next_id;
         let _ = events.send(Event::OutputPending(id));
         Some(OutputJob {
+            lock_screen: self.settings.sync_lock_screen,
             id,
             options: options.clone(),
             format: self.settings.format,
@@ -957,11 +1081,15 @@ impl Worker {
     }
 
     fn accept_composition(&mut self, composition: Composition) {
+        self.remember(&composition);
+        self.composition = Some(Arc::new(composition));
+    }
+
+    fn remember(&mut self, composition: &Composition) {
         let single = (composition.counts().0 == 1)
             .then(|| composition.source_paths().next().unwrap().to_owned());
         self.recent.push_front(single);
         self.recent.truncate(SINGLE_COOLDOWN);
-        self.composition = Some(Arc::new(composition));
     }
 
     fn random_composition(&self, seed: u64) -> Result<Option<Composition>, &'static str> {
@@ -1150,9 +1278,9 @@ impl Worker {
         }
     }
 
-    fn scheduled(&mut self, seed: u64) -> (String, Option<RgbImage>) {
-        let schedule = self.settings.schedule.clone();
-        if !schedule.enabled {
+    fn scheduled(&mut self, seed: u64, independent: bool) -> (String, Option<RgbImage>) {
+        let (enabled, ready, _) = self.settings.schedule_state(independent);
+        if !enabled {
             return (
                 tr!(
                     "定时生成未启用",
@@ -1163,7 +1291,7 @@ impl Worker {
                 None,
             );
         }
-        if !schedule.ready() {
+        if !ready {
             return (
                 tr!(
                     "定时任务需要选择输出方式",
@@ -1198,7 +1326,78 @@ impl Worker {
                     continue;
                 }
             };
+            if independent {
+                let output = self.settings.random_schedule.output.clone();
+                let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                    let Some(directory) = output.directory else {
+                        return Ok(());
+                    };
+                    let directory = directory.canonicalize()?;
+                    let data = self.data.join("random");
+                    current_output::clear(&data)?;
+                    current_output::publish(
+                        &data,
+                        &directory,
+                        &full,
+                        self.settings.format,
+                        output.mode,
+                        true,
+                        composition
+                            .source_paths()
+                            .filter(|_| output.include_sources),
+                    )
+                })();
+                let lock = self
+                    .settings
+                    .random_schedule
+                    .lock_screen
+                    .then(|| sync_lock_screen(&full));
+                let files = self.settings.random_schedule.output.directory.is_some();
+                let mut outcomes = Vec::new();
+                if let Err(err) = &result {
+                    outcomes.push(tr_format!(
+                        "定时随机输出失败：{err}",
+                        "Random output failed: {err}",
+                        "ランダム出力失敗：{err}"
+                    ));
+                } else if files {
+                    outcomes.push(
+                        tr!(
+                            "定时随机已输出",
+                            "Random collage exported",
+                            "ランダム出力完了"
+                        )
+                        .to_owned(),
+                    );
+                }
+                if let Some(update) = &lock {
+                    outcomes.push(match update {
+                        Ok(()) => tr!(
+                            "锁屏已更新",
+                            "Lock screen updated",
+                            "ロック画面を更新しました"
+                        )
+                        .to_owned(),
+                        Err(err) => err.to_string(),
+                    });
+                }
+                let mut status = outcomes.join(" · ");
+                if !(files && result.is_ok() || matches!(lock, Some(Ok(())))) {
+                    return (status, None);
+                }
+                self.remember(&composition);
+                append_write_error(
+                    &mut status,
+                    tr!("历史记录", "History", "履歴"),
+                    self.record_paths(
+                        GenerationSource::RandomSchedule,
+                        composition.source_paths().map(Path::to_owned).collect(),
+                    ),
+                );
+                return (status, None);
+            }
             self.accept_composition(composition);
+            let schedule = &self.settings.schedule;
             let mut outcomes = Vec::new();
             if schedule.apply {
                 let path = self.data.join("desktop.bmp");
@@ -1219,7 +1418,7 @@ impl Worker {
                     |_| tr!("已更换壁纸", "Wallpaper changed", "壁紙を変更しました").into(),
                 ));
             }
-            if let Some(directory) = schedule.directory {
+            if let Some(directory) = &schedule.directory {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -1586,6 +1785,7 @@ mod tests {
         };
         tasks
             .send(Task::Scheduled {
+                independent: false,
                 settings: settings.clone(),
                 seed: 43,
                 preview: false,
@@ -1600,6 +1800,7 @@ mod tests {
         settings.schedule.enabled = false;
         tasks
             .send(Task::Scheduled {
+                independent: false,
                 settings: settings.clone(),
                 seed: 44,
                 preview: false,
@@ -1833,6 +2034,7 @@ mod tests {
         };
         tasks
             .send(Task::Scheduled {
+                independent: false,
                 settings: settings.clone(),
                 seed: 42,
                 preview: true,
@@ -2007,6 +2209,111 @@ mod tests {
     }
 
     #[test]
+    fn lock_screen_preferences_are_exclusive_and_optional() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"random_schedule":{"enabled":true}}"#).unwrap();
+        assert!(!settings.sync_lock_screen && !settings.schedule_state(true).1);
+        assert!(!settings.set_lock_screen(false, true));
+        assert!(!settings.schedule_state(true).1);
+        assert!(settings.set_lock_screen(true, true));
+        assert!(!settings.sync_lock_screen && settings.schedule_state(true).1);
+        assert!(!settings.set_lock_screen(false, false));
+        assert!(settings.random_schedule.lock_screen);
+        assert!(settings.set_lock_screen(false, true));
+        let saved: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(saved.sync_lock_screen && !saved.schedule_state(true).1);
+        assert!(saved.random_schedule.enabled);
+    }
+
+    #[test]
+    fn random_output_must_be_distinct_from_both_wallpaper_folders() {
+        let folder = test_directory("output-conflict");
+        fs::create_dir_all(&folder).unwrap();
+        let mut settings = Settings::default();
+        settings.random_schedule.enabled = true;
+        settings.random_schedule.output.directory = Some(folder.clone());
+        settings.current_output.directory = Some(folder.canonicalize().unwrap());
+        assert!(!settings.schedule_state(true).1);
+        assert!(settings.conflicts_with(&folder, false));
+        settings.current_output.directory = None;
+        settings.schedule.directory = Some(folder.clone());
+        assert!(settings.random_conflict());
+        settings.schedule.directory = Some(folder.join("other"));
+        assert!(settings.schedule_state(true).1);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn independent_schedule_shares_cooldown_but_preserves_preview_and_desktop() {
+        let directory = test_directory("random-schedule");
+        let sources = directory.join("sources");
+        let output = directory.join("output");
+        fs::create_dir_all(&sources).unwrap();
+        fs::create_dir_all(&output).unwrap();
+        let original = sources.join("original.bmp");
+        RgbImage::from_pixel(480, 270, Rgb([190, 110, 50]))
+            .save(&original)
+            .unwrap();
+        let data = directory.join("data");
+        let mut settings = Settings {
+            sources: vec![sources.clone()],
+            schedule: Schedule {
+                enabled: true,
+                apply: false,
+                directory: Some(output.clone()),
+                ..Schedule::default()
+            },
+            options: Options {
+                width: 480,
+                height: 270,
+                single_probability: 100,
+                ..Options::default()
+            },
+            ..Settings::default()
+        };
+        fs::copy(&original, sources.join("second.bmp")).unwrap();
+        let (events, _) = channel();
+        let mut worker = Worker::new(
+            data.clone(),
+            settings.clone(),
+            Arc::new(AtomicBool::new(false)),
+            events.clone(),
+        );
+        worker.scan(&settings, &events).unwrap().unwrap();
+        assert!(worker.scheduled(9, false).1.is_some());
+        let preview = worker.composition.clone().unwrap();
+        let first = worker.recent[0].clone();
+        settings.schedule.enabled = false;
+        settings.schedule.directory = None;
+        settings.schedule.apply = true;
+        settings.random_schedule.enabled = true;
+        settings.random_schedule.output.directory = Some(output.clone());
+        settings.random_schedule.output.include_sources = true;
+        worker.update_settings(settings.clone());
+        assert_eq!(worker.scheduled(9, true).0, "定时随机已输出");
+        assert_ne!(worker.recent[0], first);
+        assert!(Arc::ptr_eq(&preview, worker.composition.as_ref().unwrap()));
+        assert!(!data.join("desktop.bmp").exists());
+        assert_eq!(
+            History::open(&data).batches[0].source,
+            GenerationSource::RandomSchedule
+        );
+        let files = current_output::paths(&data.join("random"));
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|file| file.exists()));
+        settings.random_schedule.output.mode = current_output::OutputMode::Copy;
+        settings.random_schedule.output.include_sources = false;
+        worker.update_settings(settings);
+        assert_eq!(worker.scheduled(9, true).0, "定时随机已输出");
+        assert_eq!(worker.recent[0], first);
+        assert!(!files[1].exists());
+        assert!(files[0].exists());
+        drop(worker);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn background_generation_records_history_without_caching_thumbnails() {
         let directory = test_directory("background-history");
         let sources = directory.join("sources");
@@ -2044,6 +2351,7 @@ mod tests {
 
         assert!(worker.run(
             Task::Scheduled {
+                independent: false,
                 settings,
                 seed: 9,
                 preview: false,

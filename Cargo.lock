@@ -3535,7 +3535,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaper-collage"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",

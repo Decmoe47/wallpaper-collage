@@ -103,6 +103,7 @@ pub fn publish(
     canvas: &RgbImage,
     format: Format,
     mode: OutputMode,
+    independent: bool,
     sources: impl Iterator<Item = impl AsRef<Path>>,
 ) -> OutputResult {
     fs::create_dir_all(data)?;
@@ -116,7 +117,12 @@ pub fn publish(
             Content::HardLink(&backing_file)
         }
     };
-    let path = directory.join(format!("wallpaper-collage-current.{}", format.extension()));
+    let prefix = if independent {
+        "wallpaper-collage-random"
+    } else {
+        "wallpaper-collage"
+    };
+    let path = directory.join(format!("{prefix}-current.{}", format.extension()));
     if let Err(error) = install(&record, &mut files, path, content) {
         for file in files {
             file.remove()?;
@@ -146,7 +152,7 @@ pub fn publish(
     }
     for (index, source) in sources.enumerate() {
         let source = source.as_ref();
-        let mut name = PathBuf::from(format!("wallpaper-collage-{:02}", index + 1));
+        let mut name = PathBuf::from(format!("{prefix}-{:02}", index + 1));
         if let Some(extension) = source.extension() {
             name.set_extension(extension);
         }
@@ -556,6 +562,7 @@ mod tests {
         settings.excluded.clear();
         tasks
             .send(Task::Scheduled {
+                independent: false,
                 settings: settings.clone(),
                 seed: 3,
                 preview: false,

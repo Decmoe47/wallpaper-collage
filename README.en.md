@@ -14,6 +14,8 @@ Turn local images into a desktop wallpaper. Mix landscape and portrait images to
 - **Image fitting** keeps each image in full view or crops it slightly to fill its space.
 - **Export** at your primary display’s resolution or a custom size. Save as PNG, JPEG, or WebP, or set the wallpaper directly in Windows.
 - **Scheduling** creates new layouts at regular intervals. Apply them automatically or save them to a folder.
+- **Lock screen** can follow the current collage or the independent random schedule. Neither requires an output folder. Enabling one turns off the other and displays a warning if they conflict.
+- **Independent random schedule** updates the latest collage in a folder on its own timer. Copy or hard-link the result and optionally the originals. It shares the single-image cooldown and leaves the desktop and preview unchanged.
 - **System tray** mode closes the WebView2 window while Rust continues running scheduled tasks. Memory use can drop from roughly 130–160 MB to about 5 MB, depending on your system.
 
 ## Download
